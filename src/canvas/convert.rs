@@ -5,10 +5,13 @@
 //! glue the display channel uses. Parts that need decoded images (pattern
 //! brushes, mask bitmaps) take the decoded data as an extra argument.
 
+use super::stroke::{LineFlags, PathFlags, PathSegment};
+use super::text::Glyph;
 use super::types::{
     AlphaFlags, Bitmask, Brush, Clip, CompositeFlags, Mask, Point, Rect, Ropd, ScaleMode,
     SurfaceFormat, Transform,
 };
+use crate::wire::msg::display as wmsg;
 use crate::wire::{consts, types as wire};
 use crate::{Error, Pixmap, Result};
 
@@ -74,6 +77,49 @@ impl From<wire::Transform> for Transform {
             t12,
         }
     }
+}
+
+impl From<consts::PathFlags> for PathFlags {
+    fn from(f: consts::PathFlags) -> Self {
+        PathFlags(f.0)
+    }
+}
+
+impl From<consts::LineFlags> for LineFlags {
+    fn from(f: consts::LineFlags) -> Self {
+        LineFlags(f.0)
+    }
+}
+
+impl From<&wmsg::PathSegment> for PathSegment {
+    /// Points stay in 28.4 fixed point.
+    fn from(s: &wmsg::PathSegment) -> Self {
+        PathSegment {
+            flags: s.flags.into(),
+            points: s.points.iter().map(|p| Point::new(p.x, p.y)).collect(),
+        }
+    }
+}
+
+impl<'a> From<&wmsg::RasterGlyph<'a>> for Glyph<'a> {
+    fn from(g: &wmsg::RasterGlyph<'a>) -> Self {
+        Glyph {
+            render_pos: g.render_pos.into(),
+            glyph_origin: g.glyph_origin.into(),
+            width: g.width,
+            height: g.height,
+            data: g.data,
+        }
+    }
+}
+
+/// Glyph depth of a wire string for [`Text::bpp`](super::Text::bpp)
+/// (`0` for vector glyphs) and whether its rows are top-down.
+pub(crate) fn string_format(s: &wmsg::GlyphString<'_>) -> (u8, bool) {
+    (
+        s.bpp().map_or(0, |b| b as u8),
+        s.flags.contains(consts::StringFlags::RASTER_TOP_DOWN),
+    )
 }
 
 /// A wire [`Clip`](wire::Clip) converted to canvas rectangles. [`Clip`]

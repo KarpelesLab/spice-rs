@@ -818,9 +818,22 @@ fn sixteen_bit_and_alpha_formats() {
 
 #[test]
 fn unsupported_ops() {
+    // Vector glyphs are the only unsupported TEXT flavour.
     let mut s = surf(1, 1, XRGB);
-    assert!(matches!(s.stroke(), Err(crate::Error::Unsupported(_))));
-    assert!(matches!(s.text(), Err(crate::Error::Unsupported(_))));
+    let text = Text {
+        glyphs: &[],
+        bpp: 0,
+        top_down: false,
+        back_area: Rect::default(),
+        fore_brush: Brush::Solid(1),
+        back_brush: Brush::None,
+        fore_mode: Ropd::OP_PUT,
+        back_mode: Ropd::default(),
+    };
+    assert!(matches!(
+        s.text(&Rect::new(0, 0, 1, 1), &Clip::None, &text),
+        Err(crate::Error::Unsupported(_))
+    ));
 }
 
 #[test]

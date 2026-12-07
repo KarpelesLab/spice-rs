@@ -593,6 +593,18 @@ fn coord(b: &mut Bytes<'_>) -> i32 {
     }
 }
 
+/// A 28.4 fixed-point stroke point: mostly on a small surface, sometimes
+/// extreme.
+fn fix_point(b: &mut Bytes<'_>) -> Point {
+    let mut c = || match b.u8() {
+        0xff => b.i32(),
+        0xfe => i32::MAX,
+        0xfd => i32::MIN,
+        v => (i32::from(v) - 32) * 4,
+    };
+    Point::new(c(), c())
+}
+
 fn rect(b: &mut Bytes<'_>) -> Rect {
     Rect::new(coord(b), coord(b), coord(b), coord(b))
 }
@@ -824,8 +836,70 @@ pub fn canvas_ops(data: &[u8]) {
                     },
                 )
             }
-            15 => s.stroke(),
-            16 => s.text(),
+            15 => {
+                let mut path = Vec::new();
+                for _ in 0..b.u8() % 6 {
+                    let flags = canvas::PathFlags(b.u8());
+                    let mut points = Vec::new();
+                    for _ in 0..b.u8() % 10 {
+                        points.push(fix_point(&mut b));
+                    }
+                    path.push(canvas::PathSegment { flags, points });
+                }
+                let mut style = Vec::new();
+                for _ in 0..b.u8() % 5 {
+                    style.push(i32::from(b.u8()) * 4);
+                }
+                s.stroke(
+                    &bbox,
+                    &clip,
+                    &canvas::Stroke {
+                        path: &path,
+                        line_flags: canvas::LineFlags(b.u8()),
+                        style: &style,
+                        brush,
+                        fore_mode: rop,
+                        back_mode: Ropd(b.u16()),
+                    },
+                )
+            }
+            16 => {
+                let bpp = [1, 4, 8, 0][usize::from(b.u8() % 4)];
+                let mut glyphs = Vec::new();
+                for _ in 0..b.u8() % 4 {
+                    let render_pos = point(&mut b);
+                    let glyph_origin = Point::new(i32::from(b.u8() as i8), i32::from(b.u8() as i8));
+                    let width = u16::from(b.u8() % 20);
+                    let height = u16::from(b.u8() % 20);
+                    let row = (usize::from(width) * bpp).div_ceil(8);
+                    let data = b.take(row * usize::from(height));
+                    glyphs.push(canvas::Glyph {
+                        render_pos,
+                        glyph_origin,
+                        width,
+                        height,
+                        data,
+                    });
+                }
+                let back_brush = match b.u8() % 3 {
+                    0 => Brush::None,
+                    _ => Brush::Solid(b.u32()),
+                };
+                s.text(
+                    &bbox,
+                    &clip,
+                    &canvas::Text {
+                        glyphs: &glyphs,
+                        bpp: bpp as u8,
+                        top_down: b.u8() & 1 != 0,
+                        back_area: rect(&mut b),
+                        fore_brush: brush,
+                        back_brush,
+                        fore_mode: if b.u8() & 1 != 0 { Ropd::OP_PUT } else { rop },
+                        back_mode: Ropd(b.u16()),
+                    },
+                )
+            }
             _ => {
                 let _ = s.pixel(b.u8().into(), b.u8().into());
                 Ok(None)

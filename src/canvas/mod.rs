@@ -9,9 +9,8 @@
 //! [`Canvas::snapshot`] to get a pixmap for it.
 //!
 //! All inputs are treated as hostile: rectangles are clamped to the surface,
-//! sizes are capped, and malformed parameters yield an [`Error`](crate::Error)
-//! instead of a panic. STROKE and TEXT are not implemented yet and return
-//! [`Error::Unsupported`](crate::Error::Unsupported).
+//! sizes are capped, and malformed parameters yield an [`Error`]
+//! instead of a panic.
 
 use std::collections::HashMap;
 
@@ -20,19 +19,24 @@ mod convert;
 mod raster;
 mod region;
 mod sample;
+mod stroke;
 mod surface;
+mod text;
 mod types;
 
 pub use composite::Composite;
 pub use convert::OwnedClip;
+pub(crate) use convert::string_format;
 pub use region::MAX_CLIP_RECTS;
+pub use stroke::{LineFlags, MAX_DASHES, MAX_STROKE_POINTS, PathFlags, PathSegment, Stroke};
 pub use surface::{AlphaBlend, Copy, Fill, Opaque, Rop3, Surface, Transparent};
+pub use text::{Glyph, Text};
 pub use types::{
     AlphaFlags, Bitmask, Brush, Clip, CompositeFlags, Mask, Point, Rect, Rop, RopInput, Ropd,
     ScaleMode, SurfaceFormat, Transform,
 };
 
-use crate::{Pixmap, Result};
+use crate::{Error, Pixmap, Result};
 
 /// All surfaces of a display channel, keyed by surface id (0 is the primary).
 #[derive(Debug, Default)]
@@ -83,6 +87,34 @@ impl Canvas {
     /// Mutable surface `id`, if any.
     pub fn get_mut(&mut self, id: u32) -> Option<&mut Surface> {
         self.surfaces.get_mut(&id)
+    }
+
+    /// STROKE on surface `id` (see [`Surface::stroke`]).
+    pub fn stroke(
+        &mut self,
+        id: u32,
+        bbox: &Rect,
+        clip: &Clip<'_>,
+        stroke: &Stroke<'_>,
+    ) -> Result<Option<Rect>> {
+        self.surface_mut(id)?.stroke(bbox, clip, stroke)
+    }
+
+    /// TEXT on surface `id` (see [`Surface::text`]).
+    pub fn text(
+        &mut self,
+        id: u32,
+        bbox: &Rect,
+        clip: &Clip<'_>,
+        text: &Text<'_>,
+    ) -> Result<Option<Rect>> {
+        self.surface_mut(id)?.text(bbox, clip, text)
+    }
+
+    fn surface_mut(&mut self, id: u32) -> Result<&mut Surface> {
+        self.surfaces
+            .get_mut(&id)
+            .ok_or_else(|| Error::protocol(format!("canvas: no surface {id}")))
     }
 
     /// Ids of all surfaces, in no particular order.

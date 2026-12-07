@@ -146,7 +146,7 @@ pub(crate) fn check_pixmap(p: &Pixmap, what: &str) -> Result<()> {
 }
 
 /// Resolved brush operand.
-enum BrushOp<'a> {
+pub(super) enum BrushOp<'a> {
     Solid(u32),
     Tile { pixmap: &'a Pixmap, pos: Point },
 }
@@ -240,7 +240,7 @@ impl Surface {
         &mut self.pixmap.row_mut(y as u32)[x0 as usize * 4..x1 as usize * 4]
     }
 
-    fn resolve_brush<'b>(&self, brush: &Brush<'b>) -> Result<BrushOp<'b>> {
+    pub(super) fn resolve_brush<'b>(&self, brush: &Brush<'b>) -> Result<BrushOp<'b>> {
         Ok(match *brush {
             // spice-common runs the rop with a zero operand.
             Brush::None => BrushOp::Solid(0),
@@ -256,7 +256,7 @@ impl Surface {
     }
 
     /// spice-common `draw_brush`: combine the brush into `rects` with `rop`.
-    fn draw_brush(
+    pub(super) fn draw_brush(
         &mut self,
         rects: &[Rect],
         mask: Option<&PlacedMask<'_>>,
@@ -583,7 +583,7 @@ impl Surface {
     }
 
     /// spice-common `clear_dest_alpha`.
-    fn clear_dest_alpha(&mut self, bbox: &Rect) {
+    pub(super) fn clear_dest_alpha(&mut self, bbox: &Rect) {
         let Some(r) = bbox.intersect(&self.bounds()) else {
             return;
         };
@@ -761,16 +761,6 @@ impl Surface {
         } else {
             (dest.top..dest.bottom).for_each(&mut copy);
         }
-    }
-
-    /// STROKE: not implemented yet.
-    pub fn stroke(&mut self) -> Result<Option<Rect>> {
-        Err(Error::unsupported("draw_stroke"))
-    }
-
-    /// TEXT: not implemented yet.
-    pub fn text(&mut self) -> Result<Option<Rect>> {
-        Err(Error::unsupported("draw_text"))
     }
 
     pub(crate) fn pixmap_mut_internal(&mut self) -> &mut Pixmap {
