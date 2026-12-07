@@ -132,8 +132,8 @@
 //!   server is the embedder's).
 //!
 //! Not supported: USB redirection, smartcard, SASL, seamless migration, GL
-//! scanout, and decoding of VP8 / VP9 / H.264 / H.265 in-crate (frames are
-//! passed through to the embedder).
+//! scanout, and decoding of VP9 / H.264 / H.265 in-crate (frames are passed
+//! through to the embedder). MJPEG and VP8 (`vp8` feature) are decoded.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

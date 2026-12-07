@@ -23,7 +23,7 @@ yourself.
   `-sys` crates.
 - **Few, pure-Rust dependencies.** [`purecrypto`](https://crates.io/crates/purecrypto)
   provides RSA-OAEP ticket auth. [`oxideav`](https://github.com/KarpelesLab/oxideav)
-  crates handle media decoding (JPEG / MJPEG, and later video codecs).
+  crates handle media decoding (JPEG / MJPEG, Opus, VP8).
   [`compcol`](https://crates.io/crates/compcol) provides LZ4 and zlib.
   SPICE-specific codecs (QUIC, LZ, GLZ, bitmap) are implemented in-crate.
 - **No GUI, no audio device.** Display updates arrive as BGRA surfaces with
@@ -116,7 +116,7 @@ with and without a password.
 | Draw commands | All of them: `FILL`, `COPY` (with scaling), `OPAQUE`, `BLEND`, `BLACKNESS` / `WHITENESS` / `INVERS`, `TRANSPARENT`, `ALPHA_BLEND`, `ROP3`, `STROKE`, `TEXT` (raster glyphs), every `COMPOSITE` operator, `COPY_BITS` | `FILL`, `COPY` |
 | Image encodings | QUIC (all types), LZ (all formats), GLZ, ZLIB_GLZ, LZ4, JPEG, JPEG_ALPHA, all bitmap formats, `SURFACE` | LZ RGB32 / RGBA, QUIC RGB32, JPEG, JPEG_ALPHA, 32-bit bitmaps |
 | Caches | Pixmap cache (lossy / lossless), palette cache, GLZ dictionary | Partial |
-| Video streams | MJPEG decoded and drawn at its presentation time, with stream reports; VP8 / VP9 / H.264 / H.265 frames passed to the embedder; preferred codec / compression | ✘ |
+| Video streams | MJPEG and VP8 (`vp8` feature, default on) decoded and drawn at their presentation time, with stream reports; VP9 / H.264 / H.265 frames passed to the embedder; preferred codec / compression | ✘ |
 | Inputs | Scancodes (incl. `E0` keys, Pause), modifiers and LED state, client and server mouse modes, all 7 buttons, wheel, motion flow control | Client mouse mode, keyboard |
 | Cursor | Every type (`ALPHA`, `MONO`, `COLOR4`…`COLOR32`), cache, position, hide | Alpha only |
 | Clipboard (vdagent) | Grab / request / release, selections, grab serial, blocking `request_clipboard` | Basic, broken selection byte |
@@ -135,10 +135,12 @@ with and without a password.
 - Seamless migration (migration messages are reported as events)
 - GL scanout (`GL_SCANOUT` is never advertised)
 - Audio / video device I/O and any GUI, by design
-- Decoding of VP8, VP9, H.264 and H.265 video streams. Frames are passed
-  through to your handlers (and only advertised to the server if you say you
-  decode them). In-crate decoding via the [oxideav](https://github.com/OxideAV)
-  crates is being evaluated codec by codec against real encoder output.
+- Decoding of VP9, H.264 and H.265 video streams. Frames are passed through
+  to your handlers (and only advertised to the server if you say you decode
+  them). MJPEG and VP8 are decoded in-crate. VP9 and H.265 decode bit-exact
+  with `oxideav-vp9` / `oxideav-h265` but are not wired yet because those
+  crates cannot drop `oxideav-core`; H.264 waits on a multi-slice deblocking
+  fix in `oxideav-h264`.
 
 ## Differences from the Go library
 

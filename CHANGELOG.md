@@ -20,9 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with dirty rectangles.
 - Image decoders: QUIC, LZ, GLZ, ZLIB_GLZ, LZ4, JPEG, JPEG_ALPHA and all
   bitmap formats.
-- Video streams: MJPEG decoded and drawn at its presentation time with
-  stream reports; VP8 / VP9 / H.264 / H.265 frames passed through to the
-  embedder on request; preferred compression and codec settings.
+- Video streams: MJPEG and VP8 (`vp8` feature, default on, via `oxideav-vp8`)
+  decoded and drawn at their presentation time with stream reports; VP9 /
+  H.264 / H.265 frames passed through to the embedder.
 - Inputs: keyboard scancodes and modifiers / LEDs, client and server mouse
   modes, all buttons and the wheel.
 - Cursor channel: every cursor type, cursor cache, position updates.

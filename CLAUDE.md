@@ -44,9 +44,13 @@ changes.
     workaround in `decode_linked_block`.
   - `oxideav-mjpeg`: fall back to the Annex K default Huffman tables for
     DHT-less MJPEG frames; `codec/jpeg.rs` injects them today.
-- VP8 / VP9 / H.264 / H.265 are passed through, not decoded in-crate, until
-  each oxideav crate is verified against real encoder output (evaluation in
-  progress; read the published source, not the crate description).
+- VP9 / H.265: `oxideav-vp9` 0.0.15 and `oxideav-h265` 0.0.19 decode
+  bit-exact against ffmpeg but hard-depend on oxideav-core; wire them (as
+  `vp9` / `h265` features, like `vp8`) once they gain a `registry` feature.
+  They also lack a frame-size cap; h265 needs a flush per access unit.
+- H.264: `oxideav-h264` 0.1.13 drifts with multi-slice + deblocking streams,
+  buffers output to the level DPB size, prints to stderr, and needs
+  oxideav-core. Passed through until fixed.
 - The GLZ dictionary (and pixmap cache) is per display channel: each display
   channel announces its own ids in `DISPLAY_INIT` instead of sharing one
   dictionary across channels.

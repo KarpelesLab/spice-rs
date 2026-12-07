@@ -81,7 +81,7 @@ src/
   `Send + Sync`, receive borrowed data and are called from the channel
   reader threads.
 - **Capabilities follow the handlers.** Codecs the client cannot decode
-  itself (VP8/VP9/H.264/H.265) are advertised only if the embedder's
+  itself (VP9/H.264/H.265; MJPEG and VP8 are built in) are advertised only if the embedder's
   handler says it decodes them, so the default handler always receives
   something usable (MJPEG). Opus is decoded/encoded in-crate with the
   `opus` feature (default on), so audio handlers get PCM unless they opt in
@@ -115,7 +115,7 @@ src/
   direction (`DisplayMsg`, `InputsMsgc`, ...).
 - **Dependencies.** `purecrypto` (RSA-OAEP ticket auth), `oxideav-mjpeg`
   (JPEG, JPEG_ALPHA, MJPEG streams), `oxideav-opus` (Opus, optional `opus`
-  feature), `compcol` (LZ4, zlib); oxideav crates with
+  feature), `oxideav-vp8` (VP8 streams, optional `vp8` feature), `compcol` (LZ4, zlib); oxideav crates with
   `default-features = false` so `oxideav-core` is never pulled in.
   SPICE-specific codecs (QUIC, LZ, GLZ, bitmap) are in-crate. Nothing else.
 
