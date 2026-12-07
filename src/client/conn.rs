@@ -1,0 +1,358 @@
+//! Per-channel connection: link handshake, a reader thread, a writer behind
+//! a mutex, and the common messages (ack window, ping, notify, ...).
+//!
+//! Channel-specific logic plugs in through [`ChannelHandler`]: the reader
+//! thread hands it every message that is not a common one, together with
+//! a [`ChannelCtx`] giving access to the session (handlers, clock, mouse
+//! mode) and to a [`ChannelSender`] for replies.
+
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::session::Session;
+use crate::handler::Event;
+use crate::wire::consts::{Caps, ChannelType};
+use crate::wire::header::{Framing, SerialCounter};
+use crate::wire::link::{LinkInfo, LinkParams, handshake};
+use crate::wire::msg::OutMessage;
+use crate::wire::msg::common::{BaseServerMsg, CommonAction, CommonState};
+use crate::{Error, Result};
+
+/// Channel-specific message processing, run on the channel's reader thread.
+pub(crate) trait ChannelHandler: Send {
+    /// Handles one channel-specific (non-common) message.
+    ///
+    /// Return `Err(Error::Closed)` to close the channel; any other error is
+    /// reported as [`Event::MessageError`] and the message is skipped.
+    /// Unknown message types should be reported with
+    /// [`ChannelCtx::unknown_message`].
+    fn handle(&mut self, ctx: &ChannelCtx, msg_type: u16, data: &[u8]) -> Result<()>;
+
+    /// The channel closed (reader thread exiting). Release resources and
+    /// wake anything waiting on this channel.
+    fn closed(&mut self, ctx: &ChannelCtx) {
+        let _ = ctx;
+    }
+}
+
+/// What a [`ChannelHandler`] can reach: the session and its own sender.
+#[derive(Clone)]
+pub(crate) struct ChannelCtx {
+    /// The session (handlers, clock, mouse mode, config, threads).
+    pub(crate) session: Arc<Session>,
+    /// This channel's writer.
+    pub(crate) sender: ChannelSender,
+}
+
+impl ChannelCtx {
+    /// Channel type.
+    pub(crate) fn channel_type(&self) -> ChannelType {
+        self.sender.channel_type()
+    }
+
+    /// Channel id.
+    pub(crate) fn id(&self) -> u8 {
+        self.sender.id()
+    }
+
+    /// Sends an event to the embedder.
+    pub(crate) fn event(&self, ev: Event) {
+        self.session.handlers.event(ev);
+    }
+
+    /// Reports a message type the channel does not handle.
+    pub(crate) fn unknown_message(&self, msg_type: u16, data: &[u8]) {
+        self.event(Event::UnknownMessage {
+            channel: self.channel_type(),
+            id: self.id(),
+            msg_type,
+            size: data.len(),
+        });
+    }
+}
+
+struct ConnShared {
+    channel_type: ChannelType,
+    id: u8,
+    framing: Framing,
+    link: LinkInfo,
+    writer: Mutex<Box<dyn Write + Send>>,
+    serial: SerialCounter,
+    closed: AtomicBool,
+    closer: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// Thread-safe handle for writing messages on one channel. Cheap to clone.
+#[derive(Clone)]
+pub(crate) struct ChannelSender(Arc<ConnShared>);
+
+impl std::fmt::Debug for ChannelSender {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ChannelSender({}:{})", self.0.channel_type, self.0.id)
+    }
+}
+
+impl ChannelSender {
+    /// Channel type.
+    pub(crate) fn channel_type(&self) -> ChannelType {
+        self.0.channel_type
+    }
+
+    /// Channel id.
+    pub(crate) fn id(&self) -> u8 {
+        self.0.id
+    }
+
+    /// The negotiated link parameters (caps, framing).
+    #[allow(dead_code)] // for sub-channel modules
+    pub(crate) fn link_info(&self) -> &LinkInfo {
+        &self.0.link
+    }
+
+    /// Whether channel capability `bit` was negotiated (both sides offered
+    /// it).
+    #[allow(dead_code)] // for sub-channel modules
+    pub(crate) fn has_cap(&self, bit: impl Into<u32>) -> bool {
+        self.0.link.channel_caps.test(bit)
+    }
+
+    /// Sends one message. Fails with [`Error::Closed`] once the channel is
+    /// closed; a write error closes the channel.
+    pub(crate) fn send(&self, msg: &OutMessage) -> Result<()> {
+        self.send_raw(msg.msg_type, &msg.data)
+    }
+
+    /// Sends one message from a type id and body.
+    pub(crate) fn send_raw(&self, msg_type: u16, body: &[u8]) -> Result<()> {
+        if self.is_closed() {
+            return Err(Error::Closed);
+        }
+        let mut w = self.0.writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Serial assigned under the lock so serials hit the wire in order.
+        let serial = if self.0.framing.mini_header {
+            0
+        } else {
+            self.0.serial.next()
+        };
+        let buf = self.0.framing.encode(serial, msg_type, body)?;
+        let res = w.write_all(&buf).and_then(|()| w.flush());
+        drop(w);
+        if let Err(e) = res {
+            self.close();
+            return Err(Error::Io(e));
+        }
+        Ok(())
+    }
+
+    /// Whether the channel is closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.closed.load(Ordering::Acquire)
+    }
+
+    /// Closes the channel: further sends fail and the transport closer (if
+    /// any) aborts the reader. Idempotent.
+    pub(crate) fn close(&self) {
+        if !self.0.closed.swap(true, Ordering::AcqRel)
+            && let Some(c) = &self.0.closer
+        {
+            c();
+        }
+    }
+}
+
+/// Read + write view over the two transport halves, for the handshake.
+struct Duplex<'a> {
+    r: &'a mut (dyn Read + Send),
+    w: &'a mut (dyn Write + Send),
+}
+
+impl Read for Duplex<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.r.read(buf)
+    }
+}
+
+impl Write for Duplex<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.w.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+/// A linked channel whose reader thread is not started yet.
+pub(crate) struct Linked {
+    pub(crate) sender: ChannelSender,
+    reader: Box<dyn Read + Send>,
+}
+
+/// Connects and links channel `channel_type`/`id`, offering `caps`.
+pub(crate) fn open(
+    session: &Arc<Session>,
+    channel_type: ChannelType,
+    id: u8,
+    caps: Caps,
+) -> Result<Linked> {
+    if session.is_closed() {
+        return Err(Error::Closed);
+    }
+    let stream = session.connector.connect(channel_type, id)?;
+    let (mut reader, mut writer, closer) = (stream.reader, stream.writer, stream.closer);
+    let params = LinkParams::new(
+        session.session_id(),
+        channel_type,
+        id,
+        session.password.as_str(),
+    )
+    .with_channel_caps(caps);
+    let info = {
+        let mut d = Duplex {
+            r: &mut *reader,
+            w: &mut *writer,
+        };
+        match handshake(&mut d, &params) {
+            Ok(i) => i,
+            Err(e) => {
+                if let Some(c) = &closer {
+                    c();
+                }
+                return Err(e);
+            }
+        }
+    };
+    let framing = info
+        .framing()
+        .with_max_message_size(session.config.max_message_size);
+    let sender = ChannelSender(Arc::new(ConnShared {
+        channel_type,
+        id,
+        framing,
+        link: info,
+        writer: Mutex::new(writer),
+        serial: SerialCounter::new(),
+        closed: AtomicBool::new(false),
+        closer,
+    }));
+    Ok(Linked { sender, reader })
+}
+
+/// Starts the reader thread of a linked channel, driving `handler`.
+pub(crate) fn start(
+    session: &Arc<Session>,
+    linked: Linked,
+    handler: Box<dyn ChannelHandler>,
+) -> Result<()> {
+    let Linked { sender, reader } = linked;
+    let ctx = ChannelCtx {
+        session: session.clone(),
+        sender: sender.clone(),
+    };
+    let name = format!("spice-{}-{}", sender.channel_type(), sender.id());
+    let res = session.spawn(name, move || reader_loop(ctx, reader, handler));
+    if res.is_err() {
+        sender.close();
+    }
+    res
+}
+
+fn reader_loop(
+    ctx: ChannelCtx,
+    mut reader: Box<dyn Read + Send>,
+    mut handler: Box<dyn ChannelHandler>,
+) {
+    let sender = &ctx.sender;
+    let framing = sender.0.framing;
+    let (channel, id) = (sender.channel_type(), sender.id());
+    let mut common = CommonState::new();
+    let mut out = Vec::new();
+    let error: Option<String> = 'outer: loop {
+        if sender.is_closed() {
+            break None;
+        }
+        let frame = match framing.read_frame(&mut *reader) {
+            Ok(f) => f,
+            Err(e) => {
+                break if sender.is_closed() {
+                    None
+                } else {
+                    Some(e.to_string())
+                };
+            }
+        };
+        let msgs = match frame.messages() {
+            Ok(m) => m,
+            Err(e) => {
+                ctx.event(Event::MessageError {
+                    channel,
+                    id,
+                    msg_type: frame.header.msg_type,
+                    error: e.to_string(),
+                });
+                continue;
+            }
+        };
+        for m in msgs {
+            out.clear();
+            let res = common.handle(m.msg_type, m.data, &mut out);
+            for o in &out {
+                if let Err(e) = sender.send(o) {
+                    break 'outer if sender.is_closed() && matches!(e, Error::Closed) {
+                        None
+                    } else {
+                        Some(e.to_string())
+                    };
+                }
+            }
+            let res = match res {
+                Ok(CommonAction::NotCommon) => handler.handle(&ctx, m.msg_type, m.data),
+                Ok(CommonAction::Event(b)) => {
+                    common_event(&ctx, m.msg_type, b);
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(()) => {}
+                Err(Error::Closed) => break 'outer None,
+                Err(e) => ctx.event(Event::MessageError {
+                    channel,
+                    id,
+                    msg_type: m.msg_type,
+                    error: e.to_string(),
+                }),
+            }
+        }
+    };
+    sender.close();
+    handler.closed(&ctx);
+    ctx.session.channel_closed(channel, id, error);
+}
+
+fn common_event(ctx: &ChannelCtx, msg_type: u16, m: BaseServerMsg<'_>) {
+    let (channel, id) = (ctx.channel_type(), ctx.id());
+    let ev = match m {
+        BaseServerMsg::Notify(n) => Event::Notify {
+            channel,
+            id,
+            severity: n.severity,
+            visibility: n.visibility,
+            what: n.what,
+            message: n.message_lossy(),
+        },
+        BaseServerMsg::Disconnecting(d) => Event::Disconnecting {
+            channel,
+            id,
+            reason: d.reason,
+        },
+        BaseServerMsg::WaitForChannels(waits) => Event::WaitForChannels { channel, id, waits },
+        _ => Event::Migration {
+            channel,
+            id,
+            msg_type,
+        },
+    };
+    ctx.event(ev);
+}

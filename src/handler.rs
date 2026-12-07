@@ -1,1 +1,703 @@
-//! Callback traits implemented by the embedding application.
+//! Callback traits the embedding application implements.
+//!
+//! The client never draws, plays sound or touches a clipboard itself: it
+//! decodes what the server sends and calls these handlers. They are split
+//! per concern; every method has a no-op default so an embedder implements
+//! only what it needs. All handlers are `Send + Sync` because they are
+//! called from the per-channel reader threads (one thread per channel, so
+//! calls for one channel are sequential, but different channels may call
+//! concurrently).
+//!
+//! Handlers receive borrowed data and should return quickly: a slow handler
+//! stalls its channel. They may call back into the
+//! [`Client`](crate::client::Client) (for example to send input), but must
+//! not call [`Client::close`](crate::client::Client::close) and then wait
+//! for the calling thread to exit.
+//!
+//! Bundle the handlers into a [`Handlers`] value:
+//!
+//! ```
+//! use std::sync::Arc;
+//! use spice::handler::{Event, EventHandler, Handlers};
+//!
+//! struct Log;
+//! impl EventHandler for Log {
+//!     fn on_event(&self, ev: Event) {
+//!         eprintln!("spice: {ev:?}");
+//!     }
+//! }
+//! let handlers = Handlers::new().with_events(Arc::new(Log));
+//! ```
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::LinkError;
+use crate::agent::{ClipboardFormat, ClipboardSelection, FileXferError, MonConfig};
+use crate::pixmap::Pixmap;
+use crate::wire::consts::{
+    AudioDataMode, AudioFmt, ChannelType, MouseMode, NotifySeverity, NotifyVisibility, SurfaceFmt,
+    VideoCodecType,
+};
+use crate::wire::types::{ChannelWait, Head, Rect};
+
+// ---------------------------------------------------------------------------
+// Display
+// ---------------------------------------------------------------------------
+
+/// A video stream announced by the server (`STREAM_CREATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamInfo {
+    /// Stream id (unique within a display channel).
+    pub stream_id: u32,
+    /// Surface the stream is drawn on.
+    pub surface_id: u32,
+    /// Codec of the frames.
+    pub codec: VideoCodecType,
+    /// Encoded frame width.
+    pub src_width: u32,
+    /// Encoded frame height.
+    pub src_height: u32,
+    /// Destination area on the surface.
+    pub dest: Rect,
+    /// Frames are stored top-down.
+    pub top_down: bool,
+}
+
+/// One encoded video frame (`STREAM_DATA` / `STREAM_DATA_SIZED`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamFrame<'a> {
+    /// Stream id.
+    pub stream_id: u32,
+    /// Presentation time in server multimedia time (ms); compare with
+    /// [`Client::mm_time`](crate::client::Client::mm_time).
+    pub mm_time: u32,
+    /// Encoded frame width (may differ per frame with `STREAM_DATA_SIZED`).
+    pub width: u32,
+    /// Encoded frame height.
+    pub height: u32,
+    /// Destination area on the surface.
+    pub dest: Rect,
+    /// The encoded frame.
+    pub data: &'a [u8],
+}
+
+/// Display output: surfaces and their updates.
+///
+/// `display` is the display channel id: each display channel has its own
+/// surface id space (surface 0 is the primary surface of that channel).
+pub trait DisplayHandler: Send + Sync {
+    /// A surface was created. `primary` is set for the surface shown on
+    /// screen (normally surface 0).
+    fn surface_created(
+        &self,
+        display: u8,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        format: SurfaceFmt,
+        primary: bool,
+    ) {
+        let _ = (display, surface_id, width, height, format, primary);
+    }
+
+    /// A surface was destroyed.
+    fn surface_destroyed(&self, display: u8, surface_id: u32) {
+        let _ = (display, surface_id);
+    }
+
+    /// The pixels in `area` of `surface_id` changed. `pixels` is the whole
+    /// surface (BGRA, see [`Pixmap`]); `area` is already clipped to it.
+    fn invalidate(&self, display: u8, surface_id: u32, pixels: &Pixmap, area: Rect) {
+        let _ = (display, surface_id, pixels, area);
+    }
+
+    /// The server finished drawing the initial content of the primary
+    /// surface (`MARK`): a good moment to show it.
+    fn mark(&self, display: u8) {
+        let _ = display;
+    }
+
+    /// The display channel was reset (`RESET`): all surfaces are gone.
+    fn reset(&self, display: u8) {
+        let _ = display;
+    }
+
+    /// Monitor layout of this display channel (`MONITORS_CONFIG`).
+    /// `max_allowed` is the largest number of monitors the guest supports.
+    fn monitors_config(&self, display: u8, heads: &[Head], max_allowed: u16) {
+        let _ = (display, heads, max_allowed);
+    }
+
+    /// A video stream was created. Streams the client decodes itself
+    /// (MJPEG) are also drawn and reported through
+    /// [`invalidate`](Self::invalidate); this callback is informational.
+    fn stream_created(&self, display: u8, stream: &StreamInfo) {
+        let _ = (display, stream);
+    }
+
+    /// An encoded frame of a stream the client cannot decode itself.
+    /// Return `true` if the embedder handled it (it then draws it itself);
+    /// otherwise the frame is dropped.
+    fn stream_frame(&self, display: u8, frame: &StreamFrame<'_>) -> bool {
+        let _ = (display, frame);
+        false
+    }
+
+    /// A stream was destroyed.
+    fn stream_destroyed(&self, display: u8, stream_id: u32) {
+        let _ = (display, stream_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cursor
+// ---------------------------------------------------------------------------
+
+/// A decoded cursor shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorImage {
+    /// Hot spot X.
+    pub hot_x: u16,
+    /// Hot spot Y.
+    pub hot_y: u16,
+    /// Pixels (BGRA with straight alpha).
+    pub pixels: Pixmap,
+}
+
+/// Mouse pointer shape and position (cursor channel).
+pub trait CursorHandler: Send + Sync {
+    /// Set the pointer shape (and make it visible).
+    fn set_cursor(&self, cursor: &CursorImage) {
+        let _ = cursor;
+    }
+
+    /// Hide the pointer.
+    fn hide_cursor(&self) {}
+
+    /// The guest moved the pointer (server mouse mode) to `x`, `y`.
+    fn move_cursor(&self, x: i32, y: i32) {
+        let _ = (x, y);
+    }
+
+    /// The cursor channel was reset (cache dropped, shape unknown).
+    fn reset_cursor(&self) {}
+}
+
+// ---------------------------------------------------------------------------
+// Audio
+// ---------------------------------------------------------------------------
+
+/// Parameters of an audio stream (`PLAYBACK_START` / `RECORD_START`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudioParams {
+    /// Number of interleaved channels.
+    pub channels: u32,
+    /// Sample format (always `S16` in practice).
+    pub format: AudioFmt,
+    /// Sample rate in Hz.
+    pub frequency: u32,
+    /// Data mode: raw PCM or Opus.
+    pub mode: AudioDataMode,
+}
+
+/// One fragment of playback audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AudioData<'a> {
+    /// Interleaved signed 16-bit PCM.
+    Pcm(&'a [i16]),
+    /// One Opus packet (only if [`AudioHandler::opus_playback`] returned
+    /// `true`).
+    Opus(&'a [u8]),
+}
+
+/// One fragment of captured audio, returned by an [`AudioSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RecordData {
+    /// Interleaved signed 16-bit PCM in the negotiated format.
+    Pcm(Vec<i16>),
+    /// One Opus packet (only when the stream mode is Opus).
+    Opus(Vec<u8>),
+}
+
+/// Pull-model audio capture source, returned by
+/// [`AudioHandler::record_start`].
+///
+/// The record channel calls [`next`](Self::next) from a dedicated thread
+/// and sends each fragment with the current multimedia time.
+pub trait AudioSource: Send {
+    /// Blocks until the next fragment is available. `None` ends the
+    /// capture (the source is dropped).
+    fn next(&mut self) -> Option<RecordData>;
+}
+
+/// Audio playback and capture.
+pub trait AudioHandler: Send + Sync {
+    /// Return `true` if the embedder can decode Opus. Only then is the
+    /// Opus capability advertised; otherwise the server sends raw PCM.
+    fn opus_playback(&self) -> bool {
+        false
+    }
+
+    /// Return `true` if the embedder's [`AudioSource`] can produce Opus.
+    fn opus_record(&self) -> bool {
+        false
+    }
+
+    /// Playback starts with `params`. `mm_time` is the server multimedia
+    /// time of the start.
+    fn playback_start(&self, params: &AudioParams, mm_time: u32) {
+        let _ = (params, mm_time);
+    }
+
+    /// A playback fragment, to be played at multimedia time `mm_time`.
+    fn playback_data(&self, data: AudioData<'_>, mm_time: u32) {
+        let _ = (data, mm_time);
+    }
+
+    /// Playback stopped.
+    fn playback_stop(&self) {}
+
+    /// Per-channel playback volume (0..=0xffff).
+    fn playback_volume(&self, volume: &[u16]) {
+        let _ = volume;
+    }
+
+    /// Playback mute state.
+    fn playback_mute(&self, mute: bool) {
+        let _ = mute;
+    }
+
+    /// Requested minimum playback latency in ms.
+    fn playback_latency(&self, latency_ms: u32) {
+        let _ = latency_ms;
+    }
+
+    /// The guest starts capturing. Return a source to send audio, or `None`
+    /// to send nothing.
+    fn record_start(&self, params: &AudioParams) -> Option<Box<dyn AudioSource>> {
+        let _ = params;
+        None
+    }
+
+    /// The guest stopped capturing (the source is dropped).
+    fn record_stop(&self) {}
+
+    /// Per-channel capture volume.
+    fn record_volume(&self, volume: &[u16]) {
+        let _ = volume;
+    }
+
+    /// Capture mute state.
+    fn record_mute(&self, mute: bool) {
+        let _ = mute;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard, agent, file transfer
+// ---------------------------------------------------------------------------
+
+/// Guest clipboard notifications (through the vdagent).
+pub trait ClipboardHandler: Send + Sync {
+    /// The guest owns `selection` and offers `formats`. Fetch the data with
+    /// [`Client::request_clipboard`](crate::client::Client::request_clipboard)
+    /// (from another thread: it blocks until the guest answers).
+    fn grabbed(&self, selection: ClipboardSelection, formats: &[ClipboardFormat]) {
+        let _ = (selection, formats);
+    }
+
+    /// The guest asks for our clipboard data (after we grabbed with
+    /// [`Client::clipboard_grab`](crate::client::Client::clipboard_grab)).
+    /// Return the data in `format`, or `None` if unavailable.
+    fn request(&self, selection: ClipboardSelection, format: ClipboardFormat) -> Option<Vec<u8>> {
+        let _ = (selection, format);
+        None
+    }
+
+    /// The guest released `selection`.
+    fn released(&self, selection: ClipboardSelection) {
+        let _ = selection;
+    }
+}
+
+/// Progress of transfers started with
+/// [`Client::send_file`](crate::client::Client::send_file).
+pub trait FileTransferHandler: Send + Sync {
+    /// The guest accepted the transfer; data is flowing.
+    fn accepted(&self, id: u32) {
+        let _ = id;
+    }
+
+    /// `sent` of `total` bytes have been queued.
+    fn progress(&self, id: u32, sent: u64, total: u64) {
+        let _ = (id, sent, total);
+    }
+
+    /// The guest confirmed the complete file.
+    fn completed(&self, id: u32) {
+        let _ = id;
+    }
+
+    /// The transfer was cancelled, locally or by the guest.
+    fn cancelled(&self, id: u32, by_agent: bool) {
+        let _ = (id, by_agent);
+    }
+
+    /// The transfer failed.
+    fn failed(&self, id: u32, error: &FileXferError) {
+        let _ = (id, error);
+    }
+}
+
+/// Guest agent state.
+pub trait AgentHandler: Send + Sync {
+    /// The agent connected (`true`) or went away (`false`).
+    fn agent_connected(&self, connected: bool) {
+        let _ = connected;
+    }
+
+    /// The agent announced its capabilities.
+    fn agent_capabilities(&self, caps: &crate::agent::Caps) {
+        let _ = caps;
+    }
+
+    /// Guest volume (`AUDIO_VOLUME_SYNC`).
+    fn audio_volume_sync(&self, is_playback: bool, mute: bool, volume: &[u16]) {
+        let _ = (is_playback, mute, volume);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+/// Diagnostics and state changes, replacing the Go library's log lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// A channel finished its link handshake.
+    ChannelConnected {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+    },
+    /// A channel listed by the server was not connected because this crate
+    /// has no implementation for it.
+    ChannelSkipped {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+    },
+    /// Connecting a sub-channel failed (the session continues without it).
+    ChannelConnectFailed {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Error text.
+        error: String,
+    },
+    /// A channel closed. `error` is `None` for a local close.
+    ChannelClosed {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Why it closed, if not requested locally.
+        error: Option<String>,
+    },
+    /// The session ended (main channel closed or `Client::close`).
+    SessionClosed,
+    /// `NOTIFY` from the server.
+    Notify {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Severity.
+        severity: NotifySeverity,
+        /// Visibility.
+        visibility: NotifyVisibility,
+        /// Error / warning / info code.
+        what: u32,
+        /// Text.
+        message: String,
+    },
+    /// `DISCONNECTING` from the server.
+    Disconnecting {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Reason.
+        reason: LinkError,
+    },
+    /// `WAIT_FOR_CHANNELS` (not honoured: messages are processed as they
+    /// arrive).
+    WaitForChannels {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// What the server asked to wait for.
+        waits: Vec<ChannelWait>,
+    },
+    /// A migration message (migration is not supported).
+    Migration {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Message type id.
+        msg_type: u16,
+    },
+    /// A message type this crate does not handle on this channel.
+    UnknownMessage {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Message type id.
+        msg_type: u16,
+        /// Body size.
+        size: usize,
+    },
+    /// A message could not be parsed or processed; it was skipped.
+    MessageError {
+        /// Channel type.
+        channel: ChannelType,
+        /// Channel id.
+        id: u8,
+        /// Message type id.
+        msg_type: u16,
+        /// Error text.
+        error: String,
+    },
+    /// `MAIN_INIT` received.
+    SessionInit {
+        /// Session id.
+        session_id: u32,
+        /// Display channels hint.
+        displays: u32,
+        /// Whether an agent is connected.
+        agent: bool,
+    },
+    /// The mouse mode changed.
+    MouseMode {
+        /// Current mode.
+        current: MouseMode,
+        /// Modes the server allows.
+        supported: MouseMode,
+    },
+    /// The VM name (`MAIN_NAME`).
+    Name(String),
+    /// The VM UUID (`MAIN_UUID`).
+    Uuid([u8; 16]),
+    /// An agent-level problem (malformed or unexpected agent message).
+    AgentError(String),
+    /// An agent message this crate does not act on (`REPLY`,
+    /// `GRAPHICS_DEVICE_INFO`, ...), as its debug text.
+    AgentMessage(String),
+}
+
+/// Receives [`Event`]s.
+pub trait EventHandler: Send + Sync {
+    /// Called for each event.
+    fn on_event(&self, event: Event) {
+        let _ = event;
+    }
+}
+
+/// A handler that ignores everything; the default for every slot of
+/// [`Handlers`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoopHandler;
+
+impl DisplayHandler for NoopHandler {}
+impl CursorHandler for NoopHandler {}
+impl AudioHandler for NoopHandler {}
+impl ClipboardHandler for NoopHandler {}
+impl FileTransferHandler for NoopHandler {}
+impl AgentHandler for NoopHandler {}
+impl EventHandler for NoopHandler {}
+
+/// The set of handlers given to
+/// [`Client::connect`](crate::client::Client::connect). Unset slots use
+/// [`NoopHandler`]. Cheap to clone.
+#[derive(Clone)]
+pub struct Handlers {
+    display: Arc<dyn DisplayHandler>,
+    cursor: Arc<dyn CursorHandler>,
+    audio: Arc<dyn AudioHandler>,
+    clipboard: Arc<dyn ClipboardHandler>,
+    file_transfer: Arc<dyn FileTransferHandler>,
+    agent: Arc<dyn AgentHandler>,
+    events: Arc<dyn EventHandler>,
+}
+
+impl Default for Handlers {
+    fn default() -> Self {
+        Handlers::new()
+    }
+}
+
+impl fmt::Debug for Handlers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handlers").finish_non_exhaustive()
+    }
+}
+
+impl Handlers {
+    /// All slots set to [`NoopHandler`].
+    pub fn new() -> Self {
+        let n = Arc::new(NoopHandler);
+        Handlers {
+            display: n.clone(),
+            cursor: n.clone(),
+            audio: n.clone(),
+            clipboard: n.clone(),
+            file_transfer: n.clone(),
+            agent: n.clone(),
+            events: n,
+        }
+    }
+
+    /// Uses one object for every slot.
+    pub fn all<T>(h: Arc<T>) -> Self
+    where
+        T: DisplayHandler
+            + CursorHandler
+            + AudioHandler
+            + ClipboardHandler
+            + FileTransferHandler
+            + AgentHandler
+            + EventHandler
+            + 'static,
+    {
+        Handlers {
+            display: h.clone(),
+            cursor: h.clone(),
+            audio: h.clone(),
+            clipboard: h.clone(),
+            file_transfer: h.clone(),
+            agent: h.clone(),
+            events: h,
+        }
+    }
+
+    /// Sets the display handler.
+    pub fn with_display(mut self, h: Arc<dyn DisplayHandler>) -> Self {
+        self.display = h;
+        self
+    }
+
+    /// Sets the cursor handler.
+    pub fn with_cursor(mut self, h: Arc<dyn CursorHandler>) -> Self {
+        self.cursor = h;
+        self
+    }
+
+    /// Sets the audio handler.
+    pub fn with_audio(mut self, h: Arc<dyn AudioHandler>) -> Self {
+        self.audio = h;
+        self
+    }
+
+    /// Sets the clipboard handler.
+    pub fn with_clipboard(mut self, h: Arc<dyn ClipboardHandler>) -> Self {
+        self.clipboard = h;
+        self
+    }
+
+    /// Sets the file transfer handler.
+    pub fn with_file_transfer(mut self, h: Arc<dyn FileTransferHandler>) -> Self {
+        self.file_transfer = h;
+        self
+    }
+
+    /// Sets the agent handler.
+    pub fn with_agent(mut self, h: Arc<dyn AgentHandler>) -> Self {
+        self.agent = h;
+        self
+    }
+
+    /// Sets the event handler.
+    pub fn with_events(mut self, h: Arc<dyn EventHandler>) -> Self {
+        self.events = h;
+        self
+    }
+
+    /// The display handler.
+    pub fn display(&self) -> &dyn DisplayHandler {
+        &*self.display
+    }
+
+    /// The cursor handler.
+    pub fn cursor(&self) -> &dyn CursorHandler {
+        &*self.cursor
+    }
+
+    /// The audio handler.
+    pub fn audio(&self) -> &dyn AudioHandler {
+        &*self.audio
+    }
+
+    /// The clipboard handler.
+    pub fn clipboard(&self) -> &dyn ClipboardHandler {
+        &*self.clipboard
+    }
+
+    /// The file transfer handler.
+    pub fn file_transfer(&self) -> &dyn FileTransferHandler {
+        &*self.file_transfer
+    }
+
+    /// The agent handler.
+    pub fn agent(&self) -> &dyn AgentHandler {
+        &*self.agent
+    }
+
+    /// Sends `event` to the event handler.
+    pub fn event(&self, event: Event) {
+        self.events.on_event(event);
+    }
+}
+
+/// A monitor for [`Client::set_monitors`](crate::client::Client::set_monitors)
+/// (the agent's `VDAgentMonConfig`).
+pub type MonitorConfig = MonConfig;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<Event>>);
+    impl EventHandler for Rec {
+        fn on_event(&self, e: Event) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+
+    #[test]
+    fn defaults_and_builder() {
+        let rec = Arc::new(Rec::default());
+        let h = Handlers::new().with_events(rec.clone());
+        h.event(Event::SessionClosed);
+        assert_eq!(*rec.0.lock().unwrap(), vec![Event::SessionClosed]);
+        assert!(!h.audio().opus_playback());
+        assert_eq!(
+            h.clipboard()
+                .request(ClipboardSelection::CLIPBOARD, ClipboardFormat::UTF8_TEXT),
+            None
+        );
+        let _ = Handlers::all(Arc::new(NoopHandler));
+        assert!(format!("{h:?}").contains("Handlers"));
+    }
+}
