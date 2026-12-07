@@ -23,6 +23,7 @@
 //! spice-common only implements the big-endian sub-byte formats; the
 //! little-endian variants use the same bit order as LZ's `PLT1_LE` / `PLT4_LE`.
 
+use crate::wire::Reader;
 use crate::{Error, Pixmap, Result};
 
 /// `SpiceBitmapFmt`.
@@ -96,6 +97,9 @@ impl BitmapFlags {
 
 /// A SPICE palette (`SpicePalette`).
 ///
+/// This is the crate's single palette type; it is also re-exported as
+/// [`wire::types::Palette`](crate::wire::types::Palette).
+///
 /// On the wire: `unique: u64`, `num_ents: u16`, then `num_ents` little-endian
 /// `u32` entries. Each entry is an `x8r8g8b8` colour (`0xXXRRGGBB`); the top
 /// byte is ignored and palette colours are always opaque. Use
@@ -124,6 +128,20 @@ impl Palette {
             .map(|e| u32::from_le_bytes(*e))
             .collect();
         Ok((Palette { unique, entries }, end))
+    }
+
+    /// Parses a wire palette from a message [`Reader`], advancing it past the
+    /// palette. The entry count is checked against the remaining input before
+    /// anything is allocated.
+    pub fn read(r: &mut Reader<'_>) -> Result<Palette> {
+        let unique = r.u64()?;
+        let n = r.u16()?;
+        let n = r.check_count(u64::from(n), 4)?;
+        let mut entries = Vec::with_capacity(n);
+        for _ in 0..n {
+            entries.push(r.u32()?);
+        }
+        Ok(Palette { unique, entries })
     }
 }
 
@@ -278,7 +296,11 @@ mod tests {
         assert_eq!(p.unique, 7);
         assert_eq!(p.entries, [0x00112233, 0xff445566]);
         assert_eq!(palette_bgra(p.entries[1]), [0x66, 0x55, 0x44, 0xff]);
+        let mut r = Reader::new(&d);
+        assert_eq!(Palette::read(&mut r).unwrap(), p);
+        assert_eq!(r.position(), 18);
         for len in 0..18 {
+            assert!(Palette::read(&mut Reader::new(&d[..len])).is_err());
             assert!(Palette::parse(&d[..len]).is_err());
         }
     }

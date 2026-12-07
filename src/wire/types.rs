@@ -332,28 +332,10 @@ impl ImageDescriptor {
     }
 }
 
-/// `Palette`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Palette {
-    /// Cache id.
-    pub unique: u64,
-    /// Entries (native 32-bit pixel values).
-    pub ents: Vec<u32>,
-}
-
-impl Palette {
-    /// Parses a `Palette`.
-    pub fn parse(r: &mut Reader<'_>) -> Result<Self> {
-        let unique = r.u64()?;
-        let n = r.u16()?;
-        let n = r.check_count(u64::from(n), 4)?;
-        let mut ents = Vec::with_capacity(n);
-        for _ in 0..n {
-            ents.push(r.u32()?);
-        }
-        Ok(Palette { unique, ents })
-    }
-}
+/// `Palette`: the crate's single palette type lives in
+/// [`codec::bitmap`](crate::codec::bitmap); parse it from a [`Reader`] with
+/// [`Palette::read`].
+pub use crate::codec::bitmap::Palette;
 
 /// `ResourceID` (entries of `DISPLAY_INVAL_LIST`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
