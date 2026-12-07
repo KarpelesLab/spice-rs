@@ -24,18 +24,26 @@
 //!   before [`invalidate`](DisplayHandler::invalidate), so the pixmap the
 //!   embedder shows is opaque. Off-screen `32_xRGB` surfaces are handed over
 //!   as is: ignore their alpha byte.
-//! - Video streams: MJPEG frames are decoded and drawn into the stream's
-//!   destination (scaled, nearest, within the stream clip) at their
-//!   presentation time: a frame whose `mm_time` is in the future is queued
-//!   per stream (bounded) and drawn when due by a per-channel timer thread;
-//!   a late frame is drawn on arrival. A frame older than the last queued
-//!   one resets the stream's queue (as spice-gtk does); destroying a stream
-//!   cancels its pending frames. Frames due more than 3 s ahead (clock
-//!   mismatch) are drawn at once.
-//!   Frames of other codecs are passed to [`DisplayHandler::stream_frame`]
-//!   on arrival if the embedder announced the codec with
-//!   [`DisplayHandler::video_codec_supported`]: scheduling them is the
-//!   embedder's job. Stream reports follow spice-gtk: one report per
+//! - Video streams: MJPEG frames, and frames of the codecs built in with a
+//!   cargo feature ([`codec::video`](crate::codec::video): VP8 with `vp8`),
+//!   are decoded and drawn into the stream's destination (scaled, nearest,
+//!   within the stream clip) at their presentation time: a frame whose
+//!   `mm_time` is in the future is queued per stream (bounded) and drawn
+//!   when due by a per-channel timer thread; a late frame is drawn on
+//!   arrival. A frame older than the last queued one resets the stream's
+//!   queue (as spice-gtk does); destroying a stream cancels its pending
+//!   frames. Frames due more than 3 s ahead (clock mismatch) are drawn at
+//!   once. MJPEG frames are decoded when drawn; frames of the built-in
+//!   inter-frame codecs are decoded on arrival, in order, by a decoder
+//!   created with the stream (`STREAM_CREATE`) and dropped with it, and
+//!   queued decoded. A frame that fails to decode is reported as
+//!   [`Event::MessageError`] and counted as dropped; the stream recovers
+//!   at the next key frame.
+//!   Frames of a codec the embedder announced with
+//!   [`DisplayHandler::video_codec_supported`] are passed to
+//!   [`DisplayHandler::stream_frame`] on arrival instead, even if the codec
+//!   is built in: scheduling them is the embedder's job. Stream reports
+//!   follow spice-gtk: one report per
 //!   `max_window_size` frames or `timeout_ms`; late frames and frames
 //!   discarded by a queue reset are counted as drops; `audio_delay` comes
 //!   from the playback channel while audio plays
@@ -60,6 +68,7 @@ use crate::canvas::{
     self, Bitmask, Brush, Canvas, Clip, Mask, OwnedClip, Rect, Ropd, ScaleMode, SurfaceFormat,
 };
 use crate::codec::jpeg;
+use crate::codec::video::{self, VideoDecoder};
 use crate::handler::{Event, StreamFrame, StreamInfo};
 use crate::image::{Image, ImageDecoder, ImagePayload, SurfaceSource};
 use crate::pixmap::Pixmap;
@@ -80,9 +89,10 @@ pub(crate) const SPEC: ChannelSpec = ChannelSpec {
     create,
 };
 
-/// Codecs an embedder may decode itself, in order of preference, with
-/// their capability bit.
-const EXTERNAL_CODECS: [(VideoCodecType, DisplayCap); 4] = [
+/// Codecs other than MJPEG, in order of preference, with their capability
+/// bit. Each is offered if the embedder decodes it or it is built in
+/// ([`video::is_supported`]).
+const VIDEO_CODECS: [(VideoCodecType, DisplayCap); 4] = [
     (VideoCodecType::H264, DisplayCap::CODEC_H264),
     (VideoCodecType::VP9, DisplayCap::CODEC_VP9),
     (VideoCodecType::VP8, DisplayCap::CODEC_VP8),
@@ -95,11 +105,11 @@ const MAX_STREAMS: usize = 1024;
 /// Total pixels of all surfaces of one channel (4 GiB of BGRA).
 const MAX_TOTAL_PIXELS: u64 = 1 << 30;
 
-/// Most MJPEG frames waiting for their presentation time, per stream.
+/// Most frames waiting for their presentation time, per stream.
 const MAX_QUEUED_FRAMES: usize = 32;
 
-/// Most bytes of MJPEG frames waiting for their presentation time, per
-/// channel.
+/// Most bytes of frames (encoded MJPEG or decoded pixels) waiting for their
+/// presentation time, per channel.
 const MAX_QUEUED_BYTES: usize = 64 << 20;
 
 /// Frames due further ahead than this (ms) are drawn at once: the clocks
@@ -122,8 +132,8 @@ fn display_caps(session: &Session) -> Caps {
         DisplayCap::CODEC_MJPEG,
         DisplayCap::PREF_VIDEO_CODEC_TYPE,
     ]);
-    for codec in external_codecs(session) {
-        if let Some((_, cap)) = EXTERNAL_CODECS.iter().find(|(c, _)| *c == codec) {
+    for codec in decodable_codecs(&external_codecs(session)) {
+        if let Some((_, cap)) = VIDEO_CODECS.iter().find(|(c, _)| *c == codec) {
             caps.set(*cap);
         }
     }
@@ -133,10 +143,20 @@ fn display_caps(session: &Session) -> Caps {
 /// The non-MJPEG codecs the embedder decodes, in preference order.
 fn external_codecs(session: &Session) -> Vec<VideoCodecType> {
     let h = session.handlers.display();
-    EXTERNAL_CODECS
+    VIDEO_CODECS
         .iter()
         .map(|(c, _)| *c)
         .filter(|c| h.video_codec_supported(*c))
+        .collect()
+}
+
+/// The non-MJPEG codecs this channel can show (decoded by the embedder or
+/// built in), in preference order.
+fn decodable_codecs(external: &[VideoCodecType]) -> Vec<VideoCodecType> {
+    VIDEO_CODECS
+        .iter()
+        .map(|(c, _)| *c)
+        .filter(|c| external.contains(c) || video::is_supported(*c))
         .collect()
 }
 
@@ -156,7 +176,10 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
         s.send(&msg::preferred_compression(c))?;
     }
     let external = external_codecs(&ctx.session);
-    let prefs = preferred_codecs(config.preferred_video_codecs.as_deref(), &external);
+    let prefs = preferred_codecs(
+        config.preferred_video_codecs.as_deref(),
+        &decodable_codecs(&external),
+    );
     if !prefs.is_empty() && s.has_cap(DisplayCap::PREF_VIDEO_CODEC_TYPE) {
         s.send(&msg::preferred_video_codec_type(&prefs))?;
     }
@@ -176,20 +199,20 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
 }
 
 /// The codecs to announce in `PREFERRED_VIDEO_CODEC_TYPE`: the configured
-/// list restricted to decodable codecs (MJPEG and `external`), without
-/// duplicates, or by default `external` then MJPEG.
+/// list restricted to decodable codecs (MJPEG and `decodable`), without
+/// duplicates, or by default `decodable` then MJPEG.
 fn preferred_codecs(
     configured: Option<&[VideoCodecType]>,
-    external: &[VideoCodecType],
+    decodable: &[VideoCodecType],
 ) -> Vec<VideoCodecType> {
     let Some(list) = configured else {
-        let mut v = external.to_vec();
+        let mut v = decodable.to_vec();
         v.push(VideoCodecType::MJPEG);
         return v;
     };
     let mut v = Vec::new();
     for &c in list {
-        if (c == VideoCodecType::MJPEG || external.contains(&c)) && !v.contains(&c) {
+        if (c == VideoCodecType::MJPEG || decodable.contains(&c)) && !v.contains(&c) {
             v.push(c);
         }
     }
@@ -226,7 +249,7 @@ pub(crate) struct DisplayShared {
     thread: OnceLock<ThreadId>,
     /// The channel's frame timer thread (same reason).
     timer_thread: OnceLock<ThreadId>,
-    /// MJPEG frames waiting for their presentation time.
+    /// Frames waiting for their presentation time.
     queue: Mutex<FrameQueue>,
     /// Signals the timer thread (with `queue`).
     queue_cond: Condvar,
@@ -288,6 +311,8 @@ impl Client {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamKind {
     Mjpeg,
+    /// Decoded by [`Stream::decoder`].
+    Builtin,
     External,
     Unsupported,
 }
@@ -306,10 +331,30 @@ struct Stream {
     info: StreamInfo,
     clip: OwnedClip,
     kind: StreamKind,
+    /// The stream's decoder ([`StreamKind::Builtin`]).
+    decoder: Option<Box<dyn VideoDecoder>>,
     report: Option<ReportState>,
 }
 
-/// An MJPEG frame and what drawing it needs (captured on arrival).
+/// The picture of a [`Job`].
+enum Picture {
+    /// An MJPEG frame, decoded when drawn.
+    Jpeg(Vec<u8>),
+    /// A frame decoded on arrival.
+    Pixels(Pixmap),
+}
+
+impl Picture {
+    /// Bytes held while queued.
+    fn len(&self) -> usize {
+        match self {
+            Picture::Jpeg(d) => d.len(),
+            Picture::Pixels(p) => p.data.len(),
+        }
+    }
+}
+
+/// A video frame and what drawing it needs (captured on arrival).
 struct Job {
     stream_id: u32,
     mm_time: u32,
@@ -319,7 +364,7 @@ struct Job {
     width: u32,
     height: u32,
     dest: wt::Rect,
-    data: Vec<u8>,
+    data: Picture,
 }
 
 /// Frames waiting for their presentation time. Whoever draws a frame
@@ -560,10 +605,15 @@ impl DisplayChannel {
         if self.streams.len() >= MAX_STREAMS && !self.streams.contains_key(&c.id) {
             return Err(Error::protocol("display: too many streams"));
         }
+        // The embedder's opt-in wins over a built-in decoder.
+        let mut decoder = None;
         let kind = if c.codec_type == VideoCodecType::MJPEG {
             StreamKind::Mjpeg
         } else if self.external.contains(&c.codec_type) {
             StreamKind::External
+        } else if let Some(d) = video::new_decoder(c.codec_type) {
+            decoder = Some(d);
+            StreamKind::Builtin
         } else {
             StreamKind::Unsupported
         };
@@ -584,6 +634,7 @@ impl DisplayChannel {
                 info,
                 clip: OwnedClip::from(&c.clip),
                 kind,
+                decoder,
                 report: None,
             },
         );
@@ -625,27 +676,42 @@ impl DisplayChannel {
         sized: Option<(u32, u32, wt::Rect)>,
         data: &[u8],
     ) -> Result<()> {
-        let s = self.streams.get(&id).ok_or_else(|| unknown_stream(id))?;
+        let s = self
+            .streams
+            .get_mut(&id)
+            .ok_or_else(|| unknown_stream(id))?;
         let (width, height, dest) =
             sized.unwrap_or((s.info.src_width, s.info.src_height, s.info.dest));
         let latency = ctx.session.clock.delta_ms(mm_time);
         let display = ctx.id();
         let mut reset_drops = 0;
         let (shown, res) = match s.kind {
-            StreamKind::Mjpeg => {
-                let job = Job {
-                    stream_id: id,
-                    mm_time,
-                    surface_id: s.info.surface_id,
-                    top_down: s.info.top_down,
-                    clip: s.clip.clone(),
-                    width,
-                    height,
-                    dest,
-                    data: data.to_vec(),
+            StreamKind::Mjpeg | StreamKind::Builtin => {
+                // Inter-frame codecs decode every frame, in order, now.
+                let picture = match s.decoder.as_mut() {
+                    None => Ok(Some(Picture::Jpeg(data.to_vec()))),
+                    Some(d) => d.decode(data).map(|p| p.map(Picture::Pixels)),
                 };
-                match self.schedule(ctx, job, latency, &mut reset_drops) {
-                    Ok(()) => (true, Ok(())),
+                match picture {
+                    // A hidden frame: nothing to show, nothing dropped.
+                    Ok(None) => (true, Ok(())),
+                    Ok(Some(picture)) => {
+                        let job = Job {
+                            stream_id: id,
+                            mm_time,
+                            surface_id: s.info.surface_id,
+                            top_down: s.info.top_down,
+                            clip: s.clip.clone(),
+                            width,
+                            height,
+                            dest,
+                            data: picture,
+                        };
+                        match self.schedule(ctx, job, latency, &mut reset_drops) {
+                            Ok(()) => (true, Ok(())),
+                            Err(e) => (false, Err(e)),
+                        }
+                    }
                     Err(e) => (false, Err(e)),
                 }
             }
@@ -669,7 +735,7 @@ impl DisplayChannel {
         res.and(report)
     }
 
-    /// Draws an MJPEG frame now, or queues it for its presentation time
+    /// Draws a frame now, or queues it for its presentation time
     /// (`latency` ms from now). Frames discarded by a queue reset are
     /// added to `drops`.
     fn schedule(&self, ctx: &ChannelCtx, job: Job, latency: i64, drops: &mut u32) -> Result<()> {
@@ -693,9 +759,9 @@ impl DisplayChannel {
         {
             // Draw now, after anything queued before it.
             while let Some(old) = q.pop(id) {
-                report_job_error(ctx, draw_job(ctx, shared, &old));
+                report_job_error(ctx, draw_job(ctx, shared, old));
             }
-            return draw_job(ctx, shared, &job);
+            return draw_job(ctx, shared, job);
         }
         while q
             .streams
@@ -703,7 +769,7 @@ impl DisplayChannel {
             .is_some_and(|d| d.len() >= MAX_QUEUED_FRAMES)
         {
             if let Some(old) = q.pop(id) {
-                report_job_error(ctx, draw_job(ctx, shared, &old));
+                report_job_error(ctx, draw_job(ctx, shared, old));
             }
         }
         q.bytes += len;
@@ -785,9 +851,12 @@ fn audio_delay(session: &Session) -> u32 {
         .unwrap_or_else(|| session.playback_latency.load(Ordering::Relaxed))
 }
 
-/// Decodes an MJPEG frame and draws it into its stream's destination.
-fn draw_job(ctx: &ChannelCtx, shared: &DisplayShared, job: &Job) -> Result<()> {
-    let mut frame = jpeg::decode(&job.data)?;
+/// Draws a frame (decoding it if MJPEG) into its stream's destination.
+fn draw_job(ctx: &ChannelCtx, shared: &DisplayShared, job: Job) -> Result<()> {
+    let mut frame = match job.data {
+        Picture::Jpeg(d) => jpeg::decode(&d)?,
+        Picture::Pixels(p) => p,
+    };
     if !job.top_down {
         flip_rows(&mut frame);
     }
@@ -851,7 +920,7 @@ fn frame_timer(ctx: &ChannelCtx, shared: &DisplayShared) {
         let wait = match next {
             Some((id, delta)) if delta <= 0 => {
                 if let Some(job) = q.pop(id) {
-                    report_job_error(ctx, draw_job(ctx, shared, &job));
+                    report_job_error(ctx, draw_job(ctx, shared, job));
                 }
                 continue;
             }

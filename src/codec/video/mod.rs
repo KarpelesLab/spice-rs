@@ -33,7 +33,7 @@ pub trait VideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// [`Error::Codec`](crate::Error::Codec) for a corrupt or undecodable
+    /// [`Error::Codec`] for a corrupt or undecodable
     /// frame (including an inter frame without a key frame before it, or a
     /// frame larger than [`MAX_PIXELS`]). The decoder stays usable: the
     /// stream decodes again at the next key frame.
@@ -192,8 +192,8 @@ fn to_bgra(img: &Yuv420<'_>, matrix: Matrix, full_range: bool) -> Result<Pixmap>
     {
         return Err(Error::codec("video: decoded planes too short"));
     }
-    let mut out = Pixmap::new(img.width, img.height)
-        .ok_or_else(|| Error::codec("video: frame too large"))?;
+    let mut out =
+        Pixmap::new(img.width, img.height).ok_or_else(|| Error::codec("video: frame too large"))?;
     if w == 0 || h == 0 {
         return Ok(out);
     }

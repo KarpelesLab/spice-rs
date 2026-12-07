@@ -132,24 +132,28 @@ pub trait DisplayHandler: Send + Sync {
     }
 
     /// A video stream was created. Streams the client decodes itself
-    /// (MJPEG) are also drawn and reported through
+    /// (MJPEG, and the codecs built in with a cargo feature: VP8 with
+    /// `vp8`) are also drawn and reported through
     /// [`invalidate`](Self::invalidate); this callback is informational.
     fn stream_created(&self, display: u8, stream: &StreamInfo) {
         let _ = (display, stream);
     }
 
     /// Return `true` if the embedder decodes `codec` itself (VP8, VP9,
-    /// H.264, H.265). Only then is the codec advertised to the server, and
-    /// frames of such streams are passed to
-    /// [`stream_frame`](Self::stream_frame). MJPEG is always decoded by the
-    /// client. Called once per display channel, when it connects.
+    /// H.264, H.265). The codec is then advertised to the server and the
+    /// frames of its streams are passed to
+    /// [`stream_frame`](Self::stream_frame) undecoded, even for a codec the
+    /// client could decode itself (VP8 with the `vp8` cargo feature, which
+    /// is otherwise advertised and decoded by default). MJPEG is always
+    /// decoded by the client. Called once per display channel, when it
+    /// connects.
     fn video_codec_supported(&self, codec: VideoCodecType) -> bool {
         let _ = codec;
         false
     }
 
-    /// An encoded frame of a stream the client cannot decode itself (a
-    /// codec accepted by [`video_codec_supported`](Self::video_codec_supported)).
+    /// An encoded frame of a stream whose codec the embedder accepted with
+    /// [`video_codec_supported`](Self::video_codec_supported).
     /// Return `true` if the embedder handled it (it then draws it itself);
     /// otherwise the frame is counted as dropped.
     fn stream_frame(&self, display: u8, frame: &StreamFrame<'_>) -> bool {
