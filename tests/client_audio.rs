@@ -378,9 +378,57 @@ fn playback_client_mute_drops_data() {
         .collect();
     assert_eq!(pcm, vec![A::Pcm(vec![2], 2)]);
     client.close();
-    // No playback channel left.
+    // No playback channel left, but the setting is kept.
     assert!(!client.set_playback_mute(true));
-    assert!(!client.playback_muted());
+    assert!(client.playback_muted());
+}
+
+#[test]
+fn playback_mute_is_session_wide() {
+    let srv = MockServer::new();
+    let rec = Recorder::new();
+    let audio = Arc::new(Audio::default());
+    // No playback channel at first.
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(&mut main, &init(7, false), &[]);
+        main
+    });
+    let handlers = rec.handlers().with_audio(audio.clone());
+    let client = Client::connect(srv.connector(), PASSWORD, handlers).unwrap();
+    let mut main = script.join().unwrap();
+    assert!(!client.set_playback_mute(true));
+    assert!(client.playback_muted());
+
+    // The channel appears later: the mute applies from its START on.
+    let script = srv.spawn(|srv| srv.accept());
+    main.send(&spice::wire::msg::main::channels_list(&[chan(
+        ChannelType::PLAYBACK,
+        0,
+    )]));
+    let mut pb = script.join().unwrap();
+    rec.wait_event(|e| {
+        matches!(e, Event::ChannelConnected { channel, .. } if *channel == ChannelType::PLAYBACK)
+    });
+    send(&mut pb, pb_start(1, 22050, 0));
+    send(&mut pb, pb_data(1, &[1, 0]));
+    pb.send_raw(PlaybackMsg::MUTE.0, &[0]);
+    audio.wait_for(|a| *a == A::PlayMute(false));
+    assert!(audio.all().iter().all(|a| !matches!(a, A::Pcm(..))));
+    assert!(audio.all().contains(&A::PlayStart(
+        AudioParams {
+            channels: 1,
+            format: AudioFmt::S16,
+            frequency: 22050,
+            mode: AudioDataMode::RAW,
+        },
+        0
+    )));
+
+    assert!(!client.toggle_playback_mute());
+    send(&mut pb, pb_data(2, &[2, 0]));
+    audio.wait_for(|a| *a == A::Pcm(vec![2], 2));
+    client.close();
 }
 
 // ---------------------------------------------------------------------------

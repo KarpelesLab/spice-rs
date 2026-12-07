@@ -8,8 +8,7 @@
 //! Use [`JitterBuffer`](super::JitterBuffer) to schedule fragments by
 //! multimedia time.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use super::conn::{ChannelCtx, ChannelHandler};
 use super::session::Session;
@@ -33,29 +32,19 @@ fn caps(session: &Session) -> Caps {
     c
 }
 
-/// State shared with [`Client`] accessors.
-#[derive(Debug, Default)]
-pub(crate) struct PlaybackShared {
-    /// Client-side mute: `DATA` is dropped before the handler.
-    muted: AtomicBool,
-}
-
 fn create(ctx: &ChannelCtx) -> Result<Created> {
-    let shared = Arc::new(PlaybackShared::default());
     Ok(Created {
         handler: Box::new(Playback {
-            shared: shared.clone(),
             opus: ctx.sender.has_cap(PlaybackCap::OPUS),
             mode: AudioDataMode::RAW,
             started: false,
             pcm: Vec::new(),
         }),
-        state: Some(shared),
+        state: None,
     })
 }
 
 struct Playback {
-    shared: Arc<PlaybackShared>,
     /// Opus was negotiated (so the handler can take Opus packets).
     opus: bool,
     /// Mode from the last `MODE` (RAW until told otherwise).
@@ -73,6 +62,7 @@ impl Playback {
 
     fn stop(&mut self, ctx: &ChannelCtx) {
         if std::mem::take(&mut self.started) {
+            ctx.session.playback_active.store(false, Ordering::Relaxed);
             ctx.session.handlers.audio().playback_stop();
         }
     }
@@ -90,7 +80,7 @@ impl ChannelHandler for Playback {
                 // Dropped: muted locally, not started, or a mode we cannot
                 // deliver (already reported when MODE/START came in).
                 if !self.started
-                    || self.shared.muted.load(Ordering::Relaxed)
+                    || ctx.session.playback_mute.load(Ordering::Relaxed)
                     || !self.mode_supported(self.mode)
                 {
                     return Ok(());
@@ -133,12 +123,16 @@ impl ChannelHandler for Playback {
                     mode: self.mode,
                 };
                 self.started = true;
+                ctx.session.playback_active.store(true, Ordering::Relaxed);
                 audio.playback_start(&params, s.time);
             }
             PlaybackServerMsg::Stop => self.stop(ctx),
             PlaybackServerMsg::Volume(v) => audio.playback_volume(&v.volume),
             PlaybackServerMsg::Mute(m) => audio.playback_mute(m),
-            PlaybackServerMsg::Latency(ms) => audio.playback_latency(ms),
+            PlaybackServerMsg::Latency(ms) => {
+                ctx.session.playback_latency.store(ms, Ordering::Relaxed);
+                audio.playback_latency(ms);
+            }
         }
         Ok(())
     }
@@ -149,41 +143,32 @@ impl ChannelHandler for Playback {
 }
 
 impl Client {
-    fn playback_channels(&self) -> Vec<Arc<PlaybackShared>> {
-        self.channels()
-            .into_iter()
-            .filter(|&(t, _)| t == ChannelType::PLAYBACK)
-            .filter_map(|(t, id)| self.channel_state::<PlaybackShared>(t, id))
-            .collect()
-    }
-
     /// Client-side playback mute (Go `SetMute`): while muted, playback
     /// `DATA` is dropped before reaching
     /// [`AudioHandler::playback_data`](crate::handler::AudioHandler::playback_data).
     /// Start/stop, volume and the server's own mute are still delivered.
     ///
-    /// Applies to the playback channels connected now; returns `false` if
-    /// there is none.
+    /// The setting is session-wide: it also applies to playback channels
+    /// connected (or reconnected) later. Returns whether a playback channel
+    /// is connected now.
     pub fn set_playback_mute(&self, mute: bool) -> bool {
-        let chans = self.playback_channels();
-        for c in &chans {
-            c.muted.store(mute, Ordering::Relaxed);
-        }
-        !chans.is_empty()
+        self.session().playback_mute.store(mute, Ordering::Relaxed);
+        self.channels()
+            .iter()
+            .any(|&(t, _)| t == ChannelType::PLAYBACK)
     }
 
-    /// Whether playback is muted client-side (Go `GetMute`). `false` if no
-    /// playback channel is connected.
+    /// Whether playback is muted client-side (Go `GetMute`).
     pub fn playback_muted(&self) -> bool {
-        self.playback_channels()
-            .first()
-            .is_some_and(|c| c.muted.load(Ordering::Relaxed))
+        self.session().playback_mute.load(Ordering::Relaxed)
     }
 
     /// Toggles the client-side playback mute (Go `ToggleMute`); returns
     /// the new state.
     pub fn toggle_playback_mute(&self) -> bool {
-        let mute = !self.playback_muted();
-        self.set_playback_mute(mute) && mute
+        !self
+            .session()
+            .playback_mute
+            .fetch_xor(true, Ordering::Relaxed)
     }
 }
