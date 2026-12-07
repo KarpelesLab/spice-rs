@@ -25,19 +25,31 @@
 //!   embedder shows is opaque. Off-screen `32_xRGB` surfaces are handed over
 //!   as is: ignore their alpha byte.
 //! - Video streams: MJPEG frames are decoded and drawn into the stream's
-//!   destination (scaled, nearest, within the stream clip) as soon as they
-//!   arrive, whatever their presentation time (no jitter buffer). Frames of
-//!   other codecs are passed to [`DisplayHandler::stream_frame`] if the
-//!   embedder announced the codec with
-//!   [`DisplayHandler::video_codec_supported`]. Stream reports follow
-//!   spice-gtk: one report per `max_window_size` frames or `timeout_ms`;
-//!   frames whose presentation time already passed on arrival are counted
-//!   as drops (they are still drawn).
+//!   destination (scaled, nearest, within the stream clip) at their
+//!   presentation time: a frame whose `mm_time` is in the future is queued
+//!   per stream (bounded) and drawn when due by a per-channel timer thread;
+//!   a late frame is drawn on arrival. A frame older than the last queued
+//!   one resets the stream's queue (as spice-gtk does); destroying a stream
+//!   cancels its pending frames. Frames due more than 3 s ahead (clock
+//!   mismatch) are drawn at once.
+//!   Frames of other codecs are passed to [`DisplayHandler::stream_frame`]
+//!   on arrival if the embedder announced the codec with
+//!   [`DisplayHandler::video_codec_supported`]: scheduling them is the
+//!   embedder's job. Stream reports follow spice-gtk: one report per
+//!   `max_window_size` frames or `timeout_ms`; late frames and frames
+//!   discarded by a queue reset are counted as drops; `audio_delay` comes
+//!   from the playback channel while audio plays
+//!   ([`AudioHandler::playback_delay`](crate::handler::AudioHandler::playback_delay),
+//!   else the server's playback latency).
+//! - `WAIT_FOR_CHANNELS` carried by `INVAL_ALL_PIXMAPS` is honoured like
+//!   the common message (the channel blocks until the other channels have
+//!   caught up, or the wait times out).
 //! - `QUALITY_INDICATOR` and the GL messages are reported as
 //!   [`Event::UnknownMessage`] (GL_SCANOUT is never advertised).
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -48,12 +60,12 @@ use crate::canvas::{
     self, Bitmask, Brush, Canvas, Clip, Mask, OwnedClip, Rect, Ropd, ScaleMode, SurfaceFormat,
 };
 use crate::codec::jpeg;
-use crate::handler::{StreamFrame, StreamInfo};
+use crate::handler::{Event, StreamFrame, StreamInfo};
 use crate::image::{Image, ImageDecoder, ImagePayload, SurfaceSource};
 use crate::pixmap::Pixmap;
 use crate::wire::consts::{
-    BitmapFlags, BitmapFmt, Caps, ChannelType, DisplayCap, ImageCompression, ImageFlags,
-    StreamFlags, SurfaceFlags, SurfaceFmt, VideoCodecType,
+    BitmapFlags, BitmapFmt, Caps, ChannelType, DisplayCap, DisplayMsg, ImageFlags, StreamFlags,
+    SurfaceFlags, SurfaceFmt, VideoCodecType,
 };
 use crate::wire::msg::display::{
     self as msg, DisplayInit, DisplayMessage, StreamActivateReport, StreamCreate, StreamReport,
@@ -82,6 +94,20 @@ const MAX_STREAMS: usize = 1024;
 
 /// Total pixels of all surfaces of one channel (4 GiB of BGRA).
 const MAX_TOTAL_PIXELS: u64 = 1 << 30;
+
+/// Most MJPEG frames waiting for their presentation time, per stream.
+const MAX_QUEUED_FRAMES: usize = 32;
+
+/// Most bytes of MJPEG frames waiting for their presentation time, per
+/// channel.
+const MAX_QUEUED_BYTES: usize = 64 << 20;
+
+/// Frames due further ahead than this (ms) are drawn at once: the clocks
+/// disagree and waiting would freeze the stream.
+const MAX_FRAME_DELAY_MS: i64 = 3_000;
+
+/// Longest sleep of the frame timer between checks for closing.
+const TIMER_POLL: Duration = Duration::from_millis(100);
 
 fn display_caps(session: &Session) -> Caps {
     let mut caps = Caps::from_bits([
@@ -123,13 +149,15 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
         glz_dictionary_id: id,
         glz_dictionary_window_size: ImageDecoder::DEFAULT_GLZ_WINDOW_PIXELS as i32,
     }))?;
-    if s.has_cap(DisplayCap::PREF_COMPRESSION) {
-        s.send(&msg::preferred_compression(ImageCompression::AUTO_GLZ))?;
+    let config = &ctx.session.config;
+    if let Some(c) = config.preferred_compression
+        && s.has_cap(DisplayCap::PREF_COMPRESSION)
+    {
+        s.send(&msg::preferred_compression(c))?;
     }
     let external = external_codecs(&ctx.session);
-    if s.has_cap(DisplayCap::PREF_VIDEO_CODEC_TYPE) {
-        let mut prefs = external.clone();
-        prefs.push(VideoCodecType::MJPEG);
+    let prefs = preferred_codecs(config.preferred_video_codecs.as_deref(), &external);
+    if !prefs.is_empty() && s.has_cap(DisplayCap::PREF_VIDEO_CODEC_TYPE) {
         s.send(&msg::preferred_video_codec_type(&prefs))?;
     }
     let shared = Arc::new(DisplayShared::default());
@@ -145,6 +173,27 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
         }),
         state: Some(shared),
     })
+}
+
+/// The codecs to announce in `PREFERRED_VIDEO_CODEC_TYPE`: the configured
+/// list restricted to decodable codecs (MJPEG and `external`), without
+/// duplicates, or by default `external` then MJPEG.
+fn preferred_codecs(
+    configured: Option<&[VideoCodecType]>,
+    external: &[VideoCodecType],
+) -> Vec<VideoCodecType> {
+    let Some(list) = configured else {
+        let mut v = external.to_vec();
+        v.push(VideoCodecType::MJPEG);
+        return v;
+    };
+    let mut v = Vec::new();
+    for &c in list {
+        if (c == VideoCodecType::MJPEG || external.contains(&c)) && !v.contains(&c) {
+            v.push(c);
+        }
+    }
+    v
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +224,12 @@ pub(crate) struct DisplayShared {
     /// The channel's reader thread (accessors called from it must not block
     /// on the lock it may already hold).
     thread: OnceLock<ThreadId>,
+    /// The channel's frame timer thread (same reason).
+    timer_thread: OnceLock<ThreadId>,
+    /// MJPEG frames waiting for their presentation time.
+    queue: Mutex<FrameQueue>,
+    /// Signals the timer thread (with `queue`).
+    queue_cond: Condvar,
 }
 
 impl DisplayShared {
@@ -185,7 +240,8 @@ impl DisplayShared {
     /// Locks for an accessor; `None` if called from inside a callback of
     /// this channel that holds the lock.
     fn lock_external(&self) -> Option<MutexGuard<'_, Surfaces>> {
-        if self.thread.get() == Some(&thread::current().id()) {
+        let me = thread::current().id();
+        if self.thread.get() == Some(&me) || self.timer_thread.get() == Some(&me) {
             match self.surfaces.try_lock() {
                 Ok(g) => Some(g),
                 Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
@@ -194,6 +250,10 @@ impl DisplayShared {
         } else {
             Some(self.lock())
         }
+    }
+
+    fn lock_queue(&self) -> MutexGuard<'_, FrameQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -249,6 +309,58 @@ struct Stream {
     report: Option<ReportState>,
 }
 
+/// An MJPEG frame and what drawing it needs (captured on arrival).
+struct Job {
+    stream_id: u32,
+    mm_time: u32,
+    surface_id: u32,
+    top_down: bool,
+    clip: OwnedClip,
+    width: u32,
+    height: u32,
+    dest: wt::Rect,
+    data: Vec<u8>,
+}
+
+/// Frames waiting for their presentation time. Whoever draws a frame
+/// holds this lock while drawing, so frames of a stream are drawn in
+/// order and a destroyed stream's frames never show up afterwards.
+#[derive(Default)]
+struct FrameQueue {
+    streams: HashMap<u32, VecDeque<Job>>,
+    bytes: usize,
+    /// The timer thread is running.
+    timer: bool,
+    /// The channel closed: the timer exits.
+    closed: bool,
+}
+
+impl FrameQueue {
+    /// Removes stream `id`'s pending frames; returns how many.
+    fn cancel(&mut self, id: u32) -> u32 {
+        let Some(q) = self.streams.remove(&id) else {
+            return 0;
+        };
+        self.bytes -= q.iter().map(|j| j.data.len()).sum::<usize>();
+        u32::try_from(q.len()).unwrap_or(u32::MAX)
+    }
+
+    fn pop(&mut self, id: u32) -> Option<Job> {
+        let q = self.streams.get_mut(&id)?;
+        let job = q.pop_front()?;
+        if q.is_empty() {
+            self.streams.remove(&id);
+        }
+        self.bytes -= job.data.len();
+        Some(job)
+    }
+
+    fn clear(&mut self) {
+        self.streams.clear();
+        self.bytes = 0;
+    }
+}
+
 struct DisplayChannel {
     shared: Arc<DisplayShared>,
     decoder: ImageDecoder,
@@ -286,9 +398,12 @@ impl ChannelHandler for DisplayChannel {
             DisplayMessage::Mark => h.mark(display),
             DisplayMessage::Reset => self.reset(ctx),
             DisplayMessage::InvalList(v) => self.decoder.invalidate(&v),
-            // The waits are for other channels' drawing; messages are
-            // processed as they arrive.
-            DisplayMessage::InvalAllPixmaps(_) => self.decoder.invalidate_all_pixmaps(),
+            DisplayMessage::InvalAllPixmaps(waits) => {
+                // Other display channels may still use pixmaps from the
+                // shared cache: wait for them first (spice-gtk does too).
+                ctx.wait_for_channels(msg_type, &waits);
+                self.decoder.invalidate_all_pixmaps();
+            }
             DisplayMessage::InvalPalette(id) => self.decoder.invalidate_palette(id),
             DisplayMessage::InvalAllPalettes => self.decoder.invalidate_all_palettes(),
             DisplayMessage::SurfaceCreate(s) => self.surface_create(ctx, &s)?,
@@ -324,9 +439,11 @@ impl ChannelHandler for DisplayChannel {
                 if self.streams.remove(&id).is_none() {
                     return Err(unknown_stream(id));
                 }
+                self.shared.lock_queue().cancel(id);
                 h.stream_destroyed(display, id);
             }
             DisplayMessage::StreamDestroyAll => {
+                self.shared.lock_queue().clear();
                 let mut ids: Vec<u32> = self.streams.drain().map(|(id, _)| id).collect();
                 ids.sort_unstable();
                 for id in ids {
@@ -346,6 +463,14 @@ impl ChannelHandler for DisplayChannel {
             m => self.draw(ctx, data, &m)?,
         }
         Ok(())
+    }
+
+    fn closed(&mut self, _ctx: &ChannelCtx) {
+        let mut q = self.shared.lock_queue();
+        q.closed = true;
+        q.clear();
+        drop(q);
+        self.shared.queue_cond.notify_all();
     }
 }
 
@@ -451,6 +576,8 @@ impl DisplayChannel {
             dest: c.dest,
             top_down: c.flags.contains(StreamFlags::TOP_DOWN),
         };
+        // A re-created stream does not inherit pending frames.
+        self.shared.lock_queue().cancel(c.id);
         self.streams.insert(
             c.id,
             Stream {
@@ -503,11 +630,25 @@ impl DisplayChannel {
             sized.unwrap_or((s.info.src_width, s.info.src_height, s.info.dest));
         let latency = ctx.session.clock.delta_ms(mm_time);
         let display = ctx.id();
+        let mut reset_drops = 0;
         let (shown, res) = match s.kind {
-            StreamKind::Mjpeg => match self.draw_mjpeg(ctx, s, width, height, dest, data) {
-                Ok(()) => (true, Ok(())),
-                Err(e) => (false, Err(e)),
-            },
+            StreamKind::Mjpeg => {
+                let job = Job {
+                    stream_id: id,
+                    mm_time,
+                    surface_id: s.info.surface_id,
+                    top_down: s.info.top_down,
+                    clip: s.clip.clone(),
+                    width,
+                    height,
+                    dest,
+                    data: data.to_vec(),
+                };
+                match self.schedule(ctx, job, latency, &mut reset_drops) {
+                    Ok(()) => (true, Ok(())),
+                    Err(e) => (false, Err(e)),
+                }
+            }
             StreamKind::External => {
                 let frame = StreamFrame {
                     stream_id: id,
@@ -524,47 +665,69 @@ impl DisplayChannel {
             }
             StreamKind::Unsupported => (false, Ok(())),
         };
-        let report = self.update_report(ctx, id, mm_time, latency, !shown);
+        let report = self.update_report(ctx, id, mm_time, latency, !shown, reset_drops);
         res.and(report)
     }
 
-    fn draw_mjpeg(
-        &self,
-        ctx: &ChannelCtx,
-        s: &Stream,
-        width: u32,
-        height: u32,
-        dest: wt::Rect,
-        data: &[u8],
-    ) -> Result<()> {
-        let mut frame = jpeg::decode(data)?;
-        if !s.info.top_down {
-            flip_rows(&mut frame);
+    /// Draws an MJPEG frame now, or queues it for its presentation time
+    /// (`latency` ms from now). Frames discarded by a queue reset are
+    /// added to `drops`.
+    fn schedule(&self, ctx: &ChannelCtx, job: Job, latency: i64, drops: &mut u32) -> Result<()> {
+        let shared = &*self.shared;
+        let mut q = shared.lock_queue();
+        let id = job.stream_id;
+        // Older than the last queued frame: reset the stream's queue, as
+        // spice-gtk does.
+        if q.streams
+            .get(&id)
+            .and_then(|d| d.back())
+            .is_some_and(|last| (job.mm_time.wrapping_sub(last.mm_time) as i32) < 0)
+        {
+            *drops = drops.saturating_add(q.cancel(id));
         }
-        let src_area = Rect::new(
-            0,
-            0,
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
-        );
-        let mut g = self.shared.lock();
-        let st = &mut *g;
-        let sid = s.info.surface_id;
-        let surf = st
-            .canvas
-            .get_mut(sid)
-            .ok_or_else(|| Error::protocol(format!("stream on unknown surface {sid}")))?;
-        let copy = canvas::Copy {
-            src: &frame,
-            src_area,
-            rop: Ropd::OP_PUT,
-            scale_mode: ScaleMode::NEAREST,
-            mask: None,
-        };
-        if let Some(r) = surf.copy(&Rect::from(dest), &s.clip.as_clip(), &copy)? {
-            notify(ctx, surf, st.primary == Some(sid), r);
+        let len = job.data.len();
+        if latency <= 0
+            || latency > MAX_FRAME_DELAY_MS
+            || q.bytes.saturating_add(len) > MAX_QUEUED_BYTES
+            || !self.ensure_timer(ctx, &mut q)
+        {
+            // Draw now, after anything queued before it.
+            while let Some(old) = q.pop(id) {
+                report_job_error(ctx, draw_job(ctx, shared, &old));
+            }
+            return draw_job(ctx, shared, &job);
         }
+        while q
+            .streams
+            .get(&id)
+            .is_some_and(|d| d.len() >= MAX_QUEUED_FRAMES)
+        {
+            if let Some(old) = q.pop(id) {
+                report_job_error(ctx, draw_job(ctx, shared, &old));
+            }
+        }
+        q.bytes += len;
+        q.streams.entry(id).or_default().push_back(job);
+        drop(q);
+        shared.queue_cond.notify_all();
         Ok(())
+    }
+
+    /// Starts the frame timer thread if needed; `false` if it cannot run.
+    fn ensure_timer(&self, ctx: &ChannelCtx, q: &mut FrameQueue) -> bool {
+        if q.timer {
+            return true;
+        }
+        if q.closed {
+            return false;
+        }
+        let (ctx2, shared) = (ctx.clone(), self.shared.clone());
+        let name = format!("spice-display-{}-timer", ctx.id());
+        q.timer = ctx
+            .session
+            .spawn(name, move || frame_timer(&ctx2, &shared))
+            .is_ok();
+        q.timer
     }
 
     /// spice-gtk `display_update_stream_report`.
@@ -575,6 +738,7 @@ impl DisplayChannel {
         mm_time: u32,
         latency: i64,
         dropped: bool,
+        extra_drops: u32,
     ) -> Result<()> {
         let Some(r) = self.streams.get_mut(&id).and_then(|s| s.report.as_mut()) else {
             return Ok(());
@@ -585,6 +749,7 @@ impl DisplayChannel {
             r.start_mm = mm_time;
         }
         r.frames = r.frames.saturating_add(1);
+        r.drops = r.drops.saturating_add(extra_drops);
         if dropped || latency < 0 {
             r.drops = r.drops.saturating_add(1);
         }
@@ -597,13 +762,107 @@ impl DisplayChannel {
                 num_frames: r.frames,
                 num_drops: r.drops,
                 last_frame_delay: latency.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                audio_delay: u32::MAX,
+                audio_delay: audio_delay(&ctx.session),
             };
             r.frames = 0;
             r.drops = 0;
             ctx.sender.send(&msg::stream_report(&report))?;
         }
         Ok(())
+    }
+}
+
+/// The `audio_delay` of a stream report: the playback delay while audio
+/// plays, else unknown (`u32::MAX`), like spice-gtk.
+fn audio_delay(session: &Session) -> u32 {
+    if !session.playback_active.load(Ordering::Relaxed) {
+        return u32::MAX;
+    }
+    session
+        .handlers
+        .audio()
+        .playback_delay()
+        .unwrap_or_else(|| session.playback_latency.load(Ordering::Relaxed))
+}
+
+/// Decodes an MJPEG frame and draws it into its stream's destination.
+fn draw_job(ctx: &ChannelCtx, shared: &DisplayShared, job: &Job) -> Result<()> {
+    let mut frame = jpeg::decode(&job.data)?;
+    if !job.top_down {
+        flip_rows(&mut frame);
+    }
+    let src_area = Rect::new(
+        0,
+        0,
+        i32::try_from(job.width).unwrap_or(i32::MAX),
+        i32::try_from(job.height).unwrap_or(i32::MAX),
+    );
+    let mut g = shared.lock();
+    let st = &mut *g;
+    let sid = job.surface_id;
+    let surf = st
+        .canvas
+        .get_mut(sid)
+        .ok_or_else(|| Error::protocol(format!("stream on unknown surface {sid}")))?;
+    let copy = canvas::Copy {
+        src: &frame,
+        src_area,
+        rop: Ropd::OP_PUT,
+        scale_mode: ScaleMode::NEAREST,
+        mask: None,
+    };
+    if let Some(r) = surf.copy(&Rect::from(job.dest), &job.clip.as_clip(), &copy)? {
+        notify(ctx, surf, st.primary == Some(sid), r);
+    }
+    Ok(())
+}
+
+/// Reports a failed deferred draw (the message that carried the frame was
+/// already handled).
+fn report_job_error(ctx: &ChannelCtx, res: Result<()>) {
+    if let Err(e) = res {
+        ctx.event(Event::MessageError {
+            channel: ctx.channel_type(),
+            id: ctx.id(),
+            msg_type: DisplayMsg::STREAM_DATA.0,
+            error: e.to_string(),
+        });
+    }
+}
+
+/// The frame timer thread: draws queued frames when due, until the channel
+/// closes.
+fn frame_timer(ctx: &ChannelCtx, shared: &DisplayShared) {
+    shared.timer_thread.get_or_init(|| thread::current().id());
+    let clock = &ctx.session.clock;
+    let mut q = shared.lock_queue();
+    loop {
+        if q.closed || ctx.sender.is_closed() || ctx.session.is_closed() {
+            q.clear();
+            q.timer = false;
+            return;
+        }
+        // The stream whose head frame is due first.
+        let next = q
+            .streams
+            .iter()
+            .filter_map(|(&id, d)| d.front().map(|j| (id, clock.delta_ms(j.mm_time))))
+            .min_by_key(|&(_, delta)| delta);
+        let wait = match next {
+            Some((id, delta)) if delta <= 0 => {
+                if let Some(job) = q.pop(id) {
+                    report_job_error(ctx, draw_job(ctx, shared, &job));
+                }
+                continue;
+            }
+            Some((_, delta)) => Duration::from_millis(delta as u64).min(TIMER_POLL),
+            None => TIMER_POLL,
+        };
+        q = shared
+            .queue_cond
+            .wait_timeout(q, wait)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 

@@ -8,11 +8,12 @@ use std::time::Duration;
 
 use common::*;
 use spice::Pixmap;
-use spice::client::Client;
+use spice::client::{Client, ClientConfig};
 use spice::codec::{jpeg, lz, quic};
-use spice::handler::Event;
+use spice::handler::{DisplayHandler, Event, Handlers};
 use spice::wire::consts::{
-    ChannelType, DisplayMsg, DisplayMsgc, ImageType, SurfaceFmt, VideoCodecType,
+    BaseMsg, ChannelType, CursorMsg, DisplayMsg, DisplayMsgc, ImageCompression, ImageType,
+    SurfaceFmt, VideoCodecType,
 };
 use spice::wire::types::{Head, Rect};
 use spice::wire::writer::Writer;
@@ -251,7 +252,6 @@ fn connect(rec: &Arc<Recorder>) -> (Client, ServerChannel, ServerChannel) {
     assert_eq!(disp.channel_type, ChannelType::DISPLAY);
     assert_eq!(disp.connection_id, SESSION);
     disp.expect(DisplayMsgc::INIT);
-    disp.expect(DisplayMsgc::PREFERRED_COMPRESSION);
     disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE);
     (client, main, disp)
 }
@@ -337,9 +337,78 @@ fn init_messages_and_caps() {
     want.push(0);
     want.extend_from_slice(&(3i32 * 1024 * 1024).to_le_bytes());
     assert_eq!(disp.expect(DisplayMsgc::INIT), want);
-    assert_eq!(disp.expect(DisplayMsgc::PREFERRED_COMPRESSION), [2]);
+    // No PREFERRED_COMPRESSION by default: the server keeps its setting.
     assert_eq!(disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE), [1, 1]);
     assert!(client.channels().contains(&(ChannelType::DISPLAY, 0)));
+    client.close();
+}
+
+/// A display handler decoding VP8 and H.264 itself.
+struct Codecs;
+
+impl DisplayHandler for Codecs {
+    fn video_codec_supported(&self, codec: VideoCodecType) -> bool {
+        matches!(codec, VideoCodecType::VP8 | VideoCodecType::H264)
+    }
+}
+
+fn connect_display(handlers: Handlers, config: ClientConfig) -> (Client, ServerChannel) {
+    let srv = MockServer::new().with_channel_caps(ChannelType::DISPLAY, vec![SERVER_CAPS]);
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(
+            &mut main,
+            &init(SESSION, false),
+            &[chan(ChannelType::DISPLAY, 0)],
+        );
+        (main, srv.accept())
+    });
+    let client = Client::connect_with_config(srv.connector(), PASSWORD, handlers, config).unwrap();
+    let (_main, mut disp) = script.join().unwrap();
+    disp.expect(DisplayMsgc::INIT);
+    (client, disp)
+}
+
+#[test]
+fn preferred_compression_and_codecs() {
+    // Defaults with embedder codecs: theirs first (H.264 before VP8), then
+    // MJPEG.
+    let (client, mut disp) = connect_display(
+        Handlers::new().with_display(Arc::new(Codecs)),
+        ClientConfig::new(),
+    );
+    assert_eq!(
+        disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE),
+        [3, 3, 2, 1]
+    );
+    client.close();
+
+    // Configured: the compression is sent; codecs we cannot decode (H.265)
+    // and duplicates are left out, the order is kept.
+    let config = ClientConfig::new()
+        .preferred_compression(Some(ImageCompression::LZ4))
+        .preferred_video_codecs([
+            VideoCodecType::MJPEG,
+            VideoCodecType::H265,
+            VideoCodecType::VP8,
+            VideoCodecType::MJPEG,
+        ]);
+    let (client, mut disp) =
+        connect_display(Handlers::new().with_display(Arc::new(Codecs)), config);
+    assert_eq!(
+        disp.expect(DisplayMsgc::PREFERRED_COMPRESSION),
+        [ImageCompression::LZ4.0]
+    );
+    assert_eq!(
+        disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE),
+        [2, 1, 2]
+    );
+    client.close();
+
+    // Nothing decodable configured: no codec preference is sent.
+    let config = ClientConfig::new().preferred_video_codecs([VideoCodecType::VP9]);
+    let (client, mut disp) = connect_display(Handlers::new(), config);
+    disp.expect_silence(Duration::from_millis(200), &[]);
     client.close();
 }
 
@@ -714,5 +783,302 @@ fn monitors_config() {
         matches!(e, Event::UnknownMessage { channel: ChannelType::DISPLAY, msg_type, .. }
             if *msg_type == DisplayMsg::QUALITY_INDICATOR.0)
     });
+    client.close();
+}
+
+// --- WAIT_FOR_CHANNELS --------------------------------------------------------
+
+fn wait_for_channels(waits: &[(ChannelType, u8, u64)]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(waits.len() as u8);
+    for &(ty, id, serial) in waits {
+        w.u8(ty.0).u8(id).u64(serial);
+    }
+    w.into_vec()
+}
+
+fn cursor_move(ch: &mut ServerChannel, x: i16, y: i16) {
+    let mut w = Writer::new();
+    w.i16(x).i16(y);
+    ch.send_raw(CursorMsg::MOVE.0, &w.into_vec());
+}
+
+fn marks(rec: &Recorder) -> usize {
+    rec.all()
+        .iter()
+        .filter(|r| matches!(r, Rec::Mark(0)))
+        .count()
+}
+
+fn position(rec: &Recorder, want: &Rec) -> usize {
+    rec.all().iter().position(|r| r == want).unwrap()
+}
+
+#[test]
+fn wait_for_channels_blocks_until_serial() {
+    let srv = MockServer::new().with_channel_caps(ChannelType::DISPLAY, vec![SERVER_CAPS]);
+    let rec = Recorder::new();
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(
+            &mut main,
+            &init(SESSION, false),
+            &[chan(ChannelType::DISPLAY, 0), chan(ChannelType::CURSOR, 0)],
+        );
+        let mut chans = srv.accept_n(2);
+        chans.sort_by_key(|c| c.channel_type);
+        let cursor = chans.pop().unwrap();
+        let disp = chans.pop().unwrap();
+        (main, disp, cursor)
+    });
+    let config = ClientConfig::new().channel_wait_timeout(Duration::from_millis(1500));
+    let client =
+        Client::connect_with_config(srv.connector(), PASSWORD, rec.handlers(), config).unwrap();
+    let (_main, mut disp, mut cursor) = script.join().unwrap();
+    assert_eq!(disp.channel_type, ChannelType::DISPLAY);
+    assert_eq!(cursor.channel_type, ChannelType::CURSOR);
+
+    // Cursor frame 1 processed.
+    cursor_move(&mut cursor, 1, 1);
+    rec.wait_for(|r| *r == Rec::CursorMove(1, 1));
+
+    // The display waits for cursor serial 3 before its MARK.
+    disp.send_raw(
+        BaseMsg::WAIT_FOR_CHANNELS.0,
+        &wait_for_channels(&[(ChannelType::CURSOR, 0, 3)]),
+    );
+    disp.send_raw(DisplayMsg::MARK.0, &[]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(marks(&rec), 0);
+    cursor_move(&mut cursor, 2, 2);
+    rec.wait_for(|r| *r == Rec::CursorMove(2, 2));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(marks(&rec), 0);
+    cursor_move(&mut cursor, 3, 3);
+    rec.wait_for(|r| matches!(r, Rec::Mark(0)));
+    assert!(position(&rec, &Rec::CursorMove(3, 3)) < position(&rec, &Rec::Mark(0)));
+    rec.wait_event(|e| {
+        matches!(
+            e,
+            Event::WaitForChannels {
+                channel: ChannelType::DISPLAY,
+                ..
+            }
+        )
+    });
+
+    // A serial already reached, or a channel that is not connected: no
+    // wait at all.
+    disp.send_raw(
+        BaseMsg::WAIT_FOR_CHANNELS.0,
+        &wait_for_channels(&[(ChannelType::CURSOR, 0, 2), (ChannelType::DISPLAY, 7, 99)]),
+    );
+    let start = std::time::Instant::now();
+    sync(&mut disp, &rec);
+    assert!(start.elapsed() < Duration::from_millis(1000));
+
+    // A serial never reached: the wait times out and processing goes on.
+    disp.send_raw(
+        BaseMsg::WAIT_FOR_CHANNELS.0,
+        &wait_for_channels(&[(ChannelType::CURSOR, 0, 50)]),
+    );
+    let start = std::time::Instant::now();
+    sync(&mut disp, &rec);
+    assert!(start.elapsed() >= Duration::from_millis(1400));
+    assert!(
+        message_errors(&rec)
+            .iter()
+            .any(|(t, e)| *t == BaseMsg::WAIT_FOR_CHANNELS.0 && e.contains("timed out"))
+    );
+
+    // INVAL_ALL_PIXMAPS carries the same waits.
+    disp.send_raw(
+        DisplayMsg::INVAL_ALL_PIXMAPS.0,
+        &wait_for_channels(&[(ChannelType::CURSOR, 0, 4)]),
+    );
+    disp.send_raw(DisplayMsg::MARK.0, &[]);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(marks(&rec), 3);
+    cursor_move(&mut cursor, 4, 4);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while marks(&rec) < 4 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(message_errors(&rec).len(), 1);
+    client.close();
+}
+
+// --- stream frame timing ----------------------------------------------------
+
+#[test]
+fn mjpeg_frames_wait_for_their_time() {
+    let rec = Recorder::new();
+    let (client, _main, mut disp) = connect(&rec);
+    primary(&mut disp);
+    let j = fixture("jpeg/rgb.jpg");
+    let jp = jpeg::decode(&j).unwrap();
+    let (jw, jh) = (jp.width as i32, jp.height as i32);
+    let at = |x: i32| rect(x, 0, x + jw, jh);
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(
+            3,
+            0,
+            VideoCodecType::MJPEG,
+            true,
+            jp.width,
+            jp.height,
+            at(0),
+            &[],
+        ),
+    );
+    disp.send_raw(
+        DisplayMsg::STREAM_ACTIVATE_REPORT.0,
+        &activate_report(3, 9, 3, 60_000),
+    );
+    let frame = |disp: &mut ServerChannel, mm: u32, x: i32| {
+        disp.send_raw(
+            DisplayMsg::STREAM_DATA_SIZED.0,
+            &stream_data_sized(3, mm, jp.width, jp.height, at(x), &j),
+        );
+    };
+    let drawn = |dest: Rect| rec.wait_for(|r| *r == Rec::Invalidate(0, 0, dest));
+
+    // Two early frames: queued, then drawn in order when due.
+    let t0 = std::time::Instant::now();
+    let now = client.mm_time();
+    frame(&mut disp, now.wrapping_add(300), 1);
+    frame(&mut disp, now.wrapping_add(500), 2);
+    sync(&mut disp, &rec);
+    assert!(invalidates(&rec).is_empty(), "drawn early");
+    drawn(at(1));
+    let e1 = t0.elapsed();
+    drawn(at(2));
+    let e2 = t0.elapsed();
+    assert!(e1 >= Duration::from_millis(250), "{e1:?}");
+    assert!(e2 >= Duration::from_millis(450), "{e2:?}");
+    assert_eq!(invalidates(&rec), vec![at(1), at(2)]);
+
+    // A late frame is drawn on arrival and counted as a drop.
+    frame(&mut disp, client.mm_time().wrapping_sub(100), 3);
+    sync(&mut disp, &rec);
+    assert_eq!(invalidates(&rec), vec![at(1), at(2), at(3)]);
+    let r = disp.recv_type(DisplayMsgc::STREAM_REPORT);
+    let u = |i: usize| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((u(0), u(1), u(2)), (3, 9, now.wrapping_add(300)));
+    assert_eq!((u(4), u(5)), (3, 1)); // frames, drops
+    assert!((u(6) as i32) < 0); // the last frame was late
+    assert_eq!(u(7), u32::MAX); // no audio playing
+
+    // A frame older than the queued one resets the queue (a drop).
+    let now = client.mm_time();
+    frame(&mut disp, now.wrapping_add(400), 4);
+    frame(&mut disp, now.wrapping_add(200), 5);
+    drawn(at(5));
+
+    // Destroying the stream cancels its pending frames.
+    frame(&mut disp, client.mm_time().wrapping_add(300), 6);
+    disp.send_raw(DisplayMsg::STREAM_DESTROY.0, &3u32.to_le_bytes());
+    rec.wait_for(|r| *r == Rec::StreamDestroyed(0, 3));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(invalidates(&rec), vec![at(1), at(2), at(3), at(5)]);
+    assert!(
+        message_errors(&rec).is_empty(),
+        "{:?}",
+        message_errors(&rec)
+    );
+    // Frames 4, 5 and 6, frame 4 dropped by the reset.
+    let r = disp.recv_type(DisplayMsgc::STREAM_REPORT);
+    let u = |i: usize| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((u(4), u(5)), (3, 1));
+    client.close();
+}
+
+/// Audio handler reporting a configurable output delay (0: unknown).
+struct Delay(Arc<Recorder>, std::sync::atomic::AtomicU32);
+
+impl spice::handler::AudioHandler for Delay {
+    fn playback_latency(&self, latency_ms: u32) {
+        self.0.push(Rec::Other(format!("latency {latency_ms}")));
+    }
+    fn playback_delay(&self) -> Option<u32> {
+        let d = self.1.load(std::sync::atomic::Ordering::SeqCst);
+        (d != 0).then_some(d)
+    }
+}
+
+#[test]
+fn stream_report_audio_delay() {
+    use spice::wire::consts::{AudioFmt, PlaybackMsg};
+    let srv = MockServer::new().with_channel_caps(ChannelType::DISPLAY, vec![SERVER_CAPS]);
+    let rec = Recorder::new();
+    let audio = Arc::new(Delay(rec.clone(), 0.into()));
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(
+            &mut main,
+            &init(SESSION, false),
+            &[
+                chan(ChannelType::DISPLAY, 0),
+                chan(ChannelType::PLAYBACK, 0),
+            ],
+        );
+        let mut chans = srv.accept_n(2);
+        chans.sort_by_key(|c| c.channel_type);
+        let pb = chans.pop().unwrap();
+        let disp = chans.pop().unwrap();
+        (main, disp, pb)
+    });
+    let handlers = rec.handlers().with_audio(audio.clone());
+    let client = Client::connect(srv.connector(), PASSWORD, handlers).unwrap();
+    let (_main, mut disp, mut pb) = script.join().unwrap();
+    assert_eq!(pb.channel_type, ChannelType::PLAYBACK);
+    primary(&mut disp);
+    let j = fixture("jpeg/rgb.jpg");
+    let jp = jpeg::decode(&j).unwrap();
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(
+            1,
+            0,
+            VideoCodecType::MJPEG,
+            true,
+            jp.width,
+            jp.height,
+            rect(0, 0, jp.width as i32, jp.height as i32),
+            &[],
+        ),
+    );
+    disp.send_raw(
+        DisplayMsg::STREAM_ACTIVATE_REPORT.0,
+        &activate_report(1, 1, 1, 60_000),
+    );
+    let report = |disp: &mut ServerChannel| {
+        disp.send_raw(
+            DisplayMsg::STREAM_DATA.0,
+            &stream_data(1, client.mm_time(), &j),
+        );
+        let r = disp.recv_type(DisplayMsgc::STREAM_REPORT);
+        u32::from_le_bytes(r[28..32].try_into().unwrap())
+    };
+    // No playback yet.
+    assert_eq!(report(&mut disp), u32::MAX);
+
+    // Playing: the server latency, or the handler's delay when it knows.
+    let mut w = Writer::new();
+    w.u32(2).u16(AudioFmt::S16.0).u32(48_000).u32(0);
+    pb.send_raw(PlaybackMsg::START.0, &w.into_vec());
+    pb.send_raw(PlaybackMsg::LATENCY.0, &150u32.to_le_bytes());
+    rec.wait_for(|r| *r == Rec::Other("latency 150".into()));
+    assert_eq!(report(&mut disp), 150);
+    audio.1.store(42, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(report(&mut disp), 42);
+
+    // Stopped: unknown again.
+    pb.send_raw(PlaybackMsg::STOP.0, &[]);
+    pb.send_raw(PlaybackMsg::LATENCY.0, &160u32.to_le_bytes());
+    rec.wait_for(|r| *r == Rec::Other("latency 160".into()));
+    assert_eq!(report(&mut disp), u32::MAX);
     client.close();
 }
