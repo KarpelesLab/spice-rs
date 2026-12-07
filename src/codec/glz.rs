@@ -1267,7 +1267,7 @@ mod tests {
     #[test]
     fn zero_width_tall_image_is_cheap() {
         let mut dict = GlzDictionary::new(16);
-        let d = header(lz_type::RGB16, true, 0, 1 << 27, 0, 0, 0);
+        let d = header(ImageType::RGB16, true, 0, 1 << 27, 0, 0, 0);
         let start = std::time::Instant::now();
         let p = dict.decode(&d).unwrap();
         assert_eq!((p.width, p.height, p.data.len()), (0, 1 << 27, 0));

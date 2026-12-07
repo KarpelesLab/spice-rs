@@ -45,6 +45,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "msg_main"
+path = "fuzz_targets/msg_main.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "msg_channels"
 path = "fuzz_targets/msg_channels.rs"
 test = false

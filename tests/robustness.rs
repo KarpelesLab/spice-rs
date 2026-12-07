@@ -209,6 +209,7 @@ sweeps!(
     frame_header,
     link_reply,
     msg_display,
+    msg_main,
     msg_channels,
     image_decode,
     codec_quic,

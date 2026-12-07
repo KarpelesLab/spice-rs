@@ -37,6 +37,17 @@ pub fn seeds(name: &str) -> Vec<Vec<u8>> {
         "msg_display" => (100u16..=330)
             .map(|t| cat(&[&t.to_le_bytes(), &[0u8; 64]]))
             .collect(),
+        "msg_main" => (101u16..=130)
+            .map(|t| cat(&[&t.to_le_bytes(), &[0u8; 48]]))
+            .chain(std::iter::once(cat(&[
+                &103u16.to_le_bytes(),
+                &[
+                    1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 0, 0,
+                    0, 0,
+                ],
+                &[0, 0, 0x10, 0],
+            ])))
+            .collect(),
         "msg_channels" => {
             let mut v = Vec::new();
             for ch in 0u8..6 {

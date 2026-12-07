@@ -24,7 +24,7 @@ use spice::canvas::{
     self, AlphaFlags, Bitmask, Brush, Canvas, Clip, Composite, CompositeFlags, Mask, Point, Rect,
     Ropd, ScaleMode, SurfaceFormat, Transform,
 };
-use spice::codec::bitmap::{self, BitmapFormat, Palette};
+use spice::codec::bitmap::{self, BitmapFmt, Palette};
 use spice::codec::glz::GlzDictionary;
 use spice::codec::{inflate, jpeg, lz, lz4, quic};
 use spice::cursor::{CursorCache, CursorShape};
@@ -36,6 +36,7 @@ use spice::wire::msg::common::{BaseServerMsg, CommonState};
 use spice::wire::msg::cursor::{CursorHeader, CursorServerMsg};
 use spice::wire::msg::display::DisplayMessage;
 use spice::wire::msg::inputs::InputsServerMsg;
+use spice::wire::msg::main::{Init as MainInit, MainClientMsg, MainServerMsg};
 use spice::wire::msg::playback::{self, PlaybackServerMsg};
 use spice::wire::msg::port::PortServerMsg;
 use spice::wire::msg::record::RecordServerMsg;
@@ -220,6 +221,24 @@ pub fn msg_display(data: &[u8]) {
         let _ = m.msg_type();
         let _ = m.base();
         let _ = format!("{m:?}");
+    }
+}
+
+/// Main channel messages (both directions): `msg_type: u16`, then the body.
+/// `MAIN_INIT` must also survive an encode/parse round trip.
+pub fn msg_main(data: &[u8]) {
+    let mut b = Bytes::new(data);
+    let msg_type = b.u16();
+    let body = b.rest();
+    if let Ok(Some(m)) = MainServerMsg::parse(msg_type, body) {
+        let _ = format!("{m:?}");
+    }
+    if let Ok(Some(m)) = MainClientMsg::parse(msg_type, body) {
+        let _ = format!("{m:?}");
+    }
+    if let Ok(init) = MainInit::parse(body) {
+        let enc = init.encode();
+        assert_eq!(MainInit::parse(&enc.data).ok(), Some(init));
     }
 }
 
@@ -435,7 +454,7 @@ pub fn codec_jpeg(data: &[u8]) {
 pub fn codec_bitmap(data: &[u8]) {
     let _ = Palette::parse(data);
     let mut b = Bytes::new(data);
-    let format = BitmapFormat(b.u8() % 12);
+    let format = BitmapFmt(b.u8() % 12);
     let flags = b.u8();
     let w = u32::from(b.u16());
     let h = u32::from(b.u16());
@@ -837,6 +856,7 @@ pub const DRIVERS: &[(&str, Driver)] = &[
     ("frame_header", frame_header),
     ("link_reply", link_reply),
     ("msg_display", msg_display),
+    ("msg_main", msg_main),
     ("msg_channels", msg_channels),
     ("image_decode", image_decode),
     ("codec_quic", codec_quic),
