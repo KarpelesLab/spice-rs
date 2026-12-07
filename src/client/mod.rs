@@ -14,7 +14,10 @@
 pub mod clock;
 pub(crate) mod conn;
 pub mod connector;
+mod jitter;
 pub(crate) mod main;
+pub(crate) mod playback;
+pub(crate) mod record;
 pub(crate) mod session;
 
 use std::io::Read;
@@ -23,6 +26,7 @@ use std::time::Duration;
 
 pub use clock::MediaClock;
 pub use connector::{ChannelStream, Connector, TcpConnector};
+pub use jitter::JitterBuffer;
 
 use self::conn::{ChannelCtx, ChannelHandler};
 use self::main::{MainChannel, MainShared};
@@ -61,7 +65,7 @@ pub(crate) struct ChannelSpec {
 
 /// Registered sub-channel implementations. Channel modules add their spec
 /// here.
-pub(crate) static CHANNELS: &[ChannelSpec] = &[];
+pub(crate) static CHANNELS: &[ChannelSpec] = &[playback::SPEC, record::SPEC];
 
 // ---------------------------------------------------------------------------
 // Configuration

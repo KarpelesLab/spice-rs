@@ -226,10 +226,18 @@ pub enum RecordData {
 /// [`AudioHandler::record_start`].
 ///
 /// The record channel calls [`next`](Self::next) from a dedicated thread
-/// and sends each fragment with the current multimedia time.
+/// and sends each fragment with the current multimedia time. Fragments
+/// must match [`AudioParams::mode`]: [`RecordData::Pcm`] in raw mode,
+/// [`RecordData::Opus`] in Opus mode (others are dropped and reported once
+/// as [`Event::MessageError`]).
 pub trait AudioSource: Send {
     /// Blocks until the next fragment is available. `None` ends the
     /// capture (the source is dropped).
+    ///
+    /// A stop (server `STOP`, channel or session close) is only noticed
+    /// between two calls, so return regularly (each captured fragment,
+    /// typically every 10–20 ms): a call that blocks longer delays
+    /// [`Client::close`](crate::client::Client::close) by as much.
     fn next(&mut self) -> Option<RecordData>;
 }
 
@@ -252,7 +260,11 @@ pub trait AudioHandler: Send + Sync {
         let _ = (params, mm_time);
     }
 
-    /// A playback fragment, to be played at multimedia time `mm_time`.
+    /// A playback fragment, to be played at multimedia time `mm_time`
+    /// (see [`JitterBuffer`](crate::client::JitterBuffer) to schedule it).
+    /// Not called while the client-side mute
+    /// ([`Client::set_playback_mute`](crate::client::Client::set_playback_mute))
+    /// is on.
     fn playback_data(&self, data: AudioData<'_>, mm_time: u32) {
         let _ = (data, mm_time);
     }
@@ -276,13 +288,17 @@ pub trait AudioHandler: Send + Sync {
     }
 
     /// The guest starts capturing. Return a source to send audio, or `None`
-    /// to send nothing.
+    /// to send nothing. `params.mode` is [`AudioDataMode::OPUS`] only if
+    /// [`opus_record`](Self::opus_record) returned `true` and the server
+    /// supports Opus; the source must then produce [`RecordData::Opus`].
     fn record_start(&self, params: &AudioParams) -> Option<Box<dyn AudioSource>> {
         let _ = params;
         None
     }
 
-    /// The guest stopped capturing (the source is dropped).
+    /// The guest stopped capturing (or the channel closed). No more data
+    /// is sent; the source is dropped once its current
+    /// [`next`](AudioSource::next) call returns.
     fn record_stop(&self) {}
 
     /// Per-channel capture volume.
