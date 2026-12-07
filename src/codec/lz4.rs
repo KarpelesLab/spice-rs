@@ -21,17 +21,10 @@
 //! the history to [`compcol::lz4::block::decode_block`] by splicing it into
 //! the block's first literal run; see there.
 
+use crate::codec::bitmap::rgb555_bgra;
+use crate::wire::consts::BitmapFmt;
 use crate::{Error, Pixmap, Result};
 use compcol::lz4::block;
-
-/// `SPICE_BITMAP_FMT_16BIT` (x1r5g5b5, little-endian).
-const FMT_16BIT: u8 = 6;
-/// `SPICE_BITMAP_FMT_24BIT` (B, G, R).
-const FMT_24BIT: u8 = 7;
-/// `SPICE_BITMAP_FMT_32BIT` (B, G, R, X).
-const FMT_32BIT: u8 = 8;
-/// `SPICE_BITMAP_FMT_RGBA` (B, G, R, A).
-const FMT_RGBA: u8 = 9;
 
 /// Largest back-reference distance an LZ4 block can express.
 const LZ4_MAX_DISTANCE: usize = 65_535;
@@ -46,11 +39,12 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Result<Pixmap> {
     let Some(([top_down, format], mut rest)) = data.split_first_chunk::<2>() else {
         return Err(Error::codec("lz4: missing header"));
     };
-    let bpp: usize = match *format {
-        FMT_16BIT => 2,
-        FMT_24BIT => 3,
-        FMT_32BIT | FMT_RGBA => 4,
-        f => return Err(Error::unsupported(format!("lz4: bitmap format {f}"))),
+    let format = BitmapFmt(*format);
+    let bpp: usize = match format {
+        BitmapFmt::BIT16 => 2,
+        BitmapFmt::BIT24 => 3,
+        BitmapFmt::BIT32 | BitmapFmt::RGBA => 4,
+        f => return Err(Error::unsupported(format!("lz4: bitmap format {}", f.0))),
     };
     let mut pix = Pixmap::new(width, height).ok_or_else(|| Error::codec("lz4: image too large"))?;
     let row_bytes = (width as usize)
@@ -95,19 +89,19 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Result<Pixmap> {
         };
         let dst = pix.row_mut(y);
         let dst = dst.as_chunks_mut::<4>().0;
-        match *format {
-            FMT_16BIT => {
+        match format {
+            BitmapFmt::BIT16 => {
                 for (d, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
                     let v = u16::from_le_bytes(*s);
-                    *d = rgb555_to_bgra(v);
+                    *d = rgb555_bgra(v);
                 }
             }
-            FMT_24BIT => {
+            BitmapFmt::BIT24 => {
                 for (d, s) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
                     *d = [s[0], s[1], s[2], 0xff];
                 }
             }
-            FMT_32BIT => {
+            BitmapFmt::BIT32 => {
                 for (d, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                     *d = [s[0], s[1], s[2], 0xff];
                 }
@@ -120,16 +114,6 @@ pub fn decode(data: &[u8], width: u32, height: u32) -> Result<Pixmap> {
         }
     }
     Ok(pix)
-}
-
-/// Expands an x1r5g5b5 pixel to opaque BGRA, replicating the high bits into
-/// the low ones like pixman does.
-fn rgb555_to_bgra(v: u16) -> [u8; 4] {
-    let ex = |c: u16| -> u8 {
-        let c = (c & 0x1f) as u8;
-        (c << 3) | (c >> 2)
-    };
-    [ex(v), ex(v >> 5), ex(v >> 10), 0xff]
 }
 
 /// Decodes one LZ4 block whose matches may reach back into `out` (the
@@ -259,7 +243,7 @@ mod tests {
         for y in (5..h as usize).step_by(3) {
             raw[y * rb..(y + 1) * rb].copy_from_slice(&row0);
         }
-        let enc = encode(&raw, rb, 3, true, FMT_RGBA);
+        let enc = encode(&raw, rb, 3, true, BitmapFmt::RGBA.0);
         let pix = decode(&enc, w, h).unwrap();
         assert_eq!(pix.data, raw);
         // The stream really does use the prefix dictionary: some block does
@@ -283,9 +267,25 @@ mod tests {
         // token 0x00 (0 literals, match length 4) with offset 4, reaching
         // entirely into block 1, then an empty closing literal sequence.
         let data = [
-            1, FMT_RGBA, //
-            0, 0, 0, 5, 0x40, 10, 20, 30, 40, //
-            0, 0, 0, 4, 0x00, 4, 0, 0x00,
+            1,
+            BitmapFmt::RGBA.0, //
+            0,
+            0,
+            0,
+            5,
+            0x40,
+            10,
+            20,
+            30,
+            40, //
+            0,
+            0,
+            0,
+            4,
+            0x00,
+            4,
+            0,
+            0x00,
         ];
         let pix = decode(&data, 2, 1).unwrap();
         assert_eq!(pix.data, [10, 20, 30, 40, 10, 20, 30, 40]);
@@ -296,7 +296,7 @@ mod tests {
         // 300 x 100 x 4 = 120 KB, many blocks; history window must slide.
         let (w, h) = (300u32, 100u32);
         let raw = pattern((w * h * 4) as usize, 7);
-        let enc = encode(&raw, (w * 4) as usize, 7, true, FMT_RGBA);
+        let enc = encode(&raw, (w * 4) as usize, 7, true, BitmapFmt::RGBA.0);
         assert_eq!(decode(&enc, w, h).unwrap().data, raw);
     }
 
@@ -305,7 +305,7 @@ mod tests {
         let (w, h) = (5u32, 3u32);
         // 24-bit, bottom-up.
         let raw: Vec<u8> = (0..(w * h * 3) as u8).collect();
-        let enc = encode(&raw, 15, 1, false, FMT_24BIT);
+        let enc = encode(&raw, 15, 1, false, BitmapFmt::BIT24.0);
         let pix = decode(&enc, w, h).unwrap();
         // Stream row 0 is the bottom row.
         assert_eq!(&pix.row(2)[..8], &[0, 1, 2, 255, 3, 4, 5, 255]);
@@ -313,7 +313,7 @@ mod tests {
 
         // 32-bit: X forced to 0xff.
         let raw = [1u8, 2, 3, 4].repeat((w * h) as usize);
-        let pix = decode(&encode(&raw, 20, 2, true, FMT_32BIT), w, h).unwrap();
+        let pix = decode(&encode(&raw, 20, 2, true, BitmapFmt::BIT32.0), w, h).unwrap();
         assert_eq!(pix.data, [1, 2, 3, 255].repeat((w * h) as usize));
 
         // 16-bit: 0x7fff is white, 0x001f is pure blue.
@@ -322,7 +322,7 @@ mod tests {
             let v: u16 = if i % 2 == 0 { 0x7fff } else { 0x001f };
             raw.extend_from_slice(&v.to_le_bytes());
         }
-        let pix = decode(&encode(&raw, 10, 1, true, FMT_16BIT), w, h).unwrap();
+        let pix = decode(&encode(&raw, 10, 1, true, BitmapFmt::BIT16.0), w, h).unwrap();
         assert_eq!(&pix.data[..8], &[255, 255, 255, 255, 255, 0, 0, 255]);
     }
 
@@ -330,7 +330,7 @@ mod tests {
     fn rejects_bad_input() {
         let (w, h) = (8u32, 8u32);
         let raw = pattern((w * h * 4) as usize, 3);
-        let enc = encode(&raw, 32, 2, true, FMT_RGBA);
+        let enc = encode(&raw, 32, 2, true, BitmapFmt::RGBA.0);
         assert!(decode(&enc, w, h).is_ok());
         for cut in 0..enc.len() {
             assert!(decode(&enc[..cut], w, h).is_err(), "cut {cut}");
@@ -343,7 +343,7 @@ mod tests {
         bad[1] = 5;
         assert!(matches!(decode(&bad, w, h), Err(Error::Unsupported(_))));
         // Empty block.
-        assert!(decode(&[1, FMT_RGBA, 0, 0, 0, 0], w, h).is_err());
+        assert!(decode(&[1, BitmapFmt::RGBA.0, 0, 0, 0, 0], w, h).is_err());
         // Huge dimensions don't allocate.
         assert!(decode(&enc, u32::MAX, u32::MAX).is_err());
     }
@@ -352,7 +352,7 @@ mod tests {
     fn mutation_fuzz_never_panics() {
         let (w, h) = (16u32, 12u32);
         let raw = pattern((w * h * 4) as usize, 11);
-        let enc = encode(&raw, 64, 3, true, FMT_RGBA);
+        let enc = encode(&raw, 64, 3, true, BitmapFmt::RGBA.0);
         let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next = || {
             s ^= s << 13;
