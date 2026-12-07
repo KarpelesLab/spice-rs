@@ -8,7 +8,8 @@
 //!   encryption and capability negotiation.
 //! - [`header`]: full and mini data headers, sub-message lists, size limits.
 //! - [`types`]: shared structures (`Rect`, `Clip`, `Brush`, ...).
-//! - [`msg`]: typed messages, starting with the ones common to every channel.
+//! - [`msg`]: typed messages: the ones common to every channel, then one
+//!   module per channel.
 
 pub mod consts;
 pub mod header;

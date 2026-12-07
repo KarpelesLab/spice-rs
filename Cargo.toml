@@ -9,7 +9,7 @@ license = "MIT"
 keywords = ["spice", "qemu", "remote-desktop", "vdi", "protocol"]
 categories = ["network-programming", "virtualization", "multimedia"]
 # Keep CI config and the reference test corpus out of the published crate.
-exclude = [".github", "testdata", "PLAN.md", "CLAUDE.md", "fuzz"]
+exclude = [".github", "testdata", "CLAUDE.md", "fuzz"]
 
 [package.metadata.docs.rs]
 all-features = true
