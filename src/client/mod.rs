@@ -62,7 +62,7 @@ pub(crate) struct ChannelSpec {
     /// Channel type served.
     pub(crate) channel_type: ChannelType,
     /// Channel caps to offer in the link (may depend on the handlers, e.g.
-    /// Opus only if the audio handler decodes it).
+    /// video codecs only if the display handler decodes them).
     pub(crate) caps: fn(&Session) -> Caps,
     /// Builds the handler once the link is up, before the reader starts.
     /// May send initial messages (e.g. `DISPLAY_INIT`) with `ctx.sender`.

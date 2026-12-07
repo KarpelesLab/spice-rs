@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Inputs: keyboard scancodes and modifiers / LEDs, client and server mouse
   modes, all buttons and the wheel.
 - Cursor channel: every cursor type, cursor cache, position updates.
-- Audio: playback and record as raw PCM or pass-through Opus, volume, mute
+- Audio: playback and record with in-crate Opus decode/encode (`opus` feature, default on, via `oxideav-opus`), raw PCM, or opt-in Opus pass-through; volume, mute
   and latency, plus a `JitterBuffer` helper.
 - vdagent: clipboard with selections, multi-monitor configuration, and file
   transfer from any `Read` source with progress and cancellation.

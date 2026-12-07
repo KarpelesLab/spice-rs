@@ -120,8 +120,10 @@
 //! - **Inputs:** keyboard (scancodes, modifiers / LEDs), client and server
 //!   mouse modes, all buttons and the wheel.
 //! - **Cursor:** every cursor type, the cursor cache, position updates.
-//! - **Audio:** playback and record as raw PCM, or Opus packets passed
-//!   through when the embedder opts in; volume, mute, latency; an optional
+//! - **Audio:** playback and record with Opus decoded / encoded in-crate
+//!   (`opus` feature, on by default, via `oxideav-opus`) so handlers always
+//!   see PCM, or raw Opus passed through when the embedder opts in; volume,
+//!   mute, latency; an optional
 //!   [`JitterBuffer`](client::JitterBuffer).
 //! - **Agent:** clipboard (with selections), monitor configuration, file
 //!   transfer from any [`Read`](std::io::Read) source.
@@ -130,7 +132,8 @@
 //!   server is the embedder's).
 //!
 //! Not supported: USB redirection, smartcard, SASL, seamless migration, GL
-//! scanout, and decoding of VP8 / VP9 / H.264 / H.265 / Opus in-crate.
+//! scanout, and decoding of VP8 / VP9 / H.264 / H.265 in-crate (frames are
+//! passed through to the embedder).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

@@ -121,7 +121,7 @@ with and without a password.
 | Cursor | Every type (`ALPHA`, `MONO`, `COLOR4`…`COLOR32`), cache, position, hide | Alpha only |
 | Clipboard (vdagent) | Grab / request / release, selections, grab serial, blocking `request_clipboard` | Basic, broken selection byte |
 | Monitors | Multi-monitor `MONITORS_CONFIG` with positions, server monitor layout reported | ✔ |
-| Audio playback / record | Raw PCM or Opus packets (pass-through, opt-in), volume, mute, latency, record pull source, jitter buffer helper; no device | PortAudio + Opus |
+| Audio playback / record | Opus decoded and encoded in-crate (`opus` feature, default on, `oxideav-opus`), or raw PCM; Opus pass-through opt-in; volume, mute, latency, record pull source, jitter buffer helper; no device | PortAudio + libopus |
 | File transfer | vdagent `FILE_XFER` on the main channel, any `Read` source, progress, cancel, detailed errors | Broken |
 | Port channels | Named byte pipes (`spiceport`), LZ4 `COMPRESSED_DATA` | ✘ |
 | WebDAV folder sharing | Client-side connection mux; you bring the WebDAV server | ✘ |
@@ -135,13 +135,10 @@ with and without a password.
 - Seamless migration (migration messages are reported as events)
 - GL scanout (`GL_SCANOUT` is never advertised)
 - Audio / video device I/O and any GUI, by design
-- Decoding of VP8, VP9, H.264, H.265 and Opus. These are passed through to
-  your handlers (and only advertised to the server if you say you decode
-  them). They will be decoded in-crate once the corresponding
-  [oxideav](https://github.com/OxideAV) crates decode for real: as of this
-  writing, `oxideav-vp8` 0.2.10, `oxideav-vp9` 0.0.15, `oxideav-h265` 0.0.19
-  and `oxideav-opus` 0.0.15 on crates.io are scaffolds, and `oxideav-h264`
-  0.1.12 has no decode functionality yet.
+- Decoding of VP8, VP9, H.264 and H.265 video streams. Frames are passed
+  through to your handlers (and only advertised to the server if you say you
+  decode them). In-crate decoding via the [oxideav](https://github.com/OxideAV)
+  crates is being evaluated codec by codec against real encoder output.
 
 ## Differences from the Go library
 

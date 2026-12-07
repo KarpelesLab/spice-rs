@@ -81,9 +81,12 @@ src/
   `Send + Sync`, receive borrowed data and are called from the channel
   reader threads.
 - **Capabilities follow the handlers.** Codecs the client cannot decode
-  itself (VP8/VP9/H.264/H.265, Opus) are advertised only if the embedder's
+  itself (VP8/VP9/H.264/H.265) are advertised only if the embedder's
   handler says it decodes them, so the default handler always receives
-  something usable (MJPEG, raw PCM).
+  something usable (MJPEG). Opus is decoded/encoded in-crate with the
+  `opus` feature (default on), so audio handlers get PCM unless they opt in
+  to raw Opus pass-through; without the feature Opus is only offered on
+  opt-in.
 - **Pixel format.** Surfaces and decoded images are `Pixmap`s: top-down
   `Vec<u8>` in SPICE's native `B, G, R, A/X` order with a stride, no
   per-pixel conversion on the hot path. `Pixmap::to_rgba` converts for
@@ -111,8 +114,10 @@ src/
   round-trip instead of being parse errors. Message ids are per channel and
   direction (`DisplayMsg`, `InputsMsgc`, ...).
 - **Dependencies.** `purecrypto` (RSA-OAEP ticket auth), `oxideav-mjpeg`
-  (JPEG, JPEG_ALPHA, MJPEG streams), `compcol` (LZ4, zlib). SPICE-specific
-  codecs (QUIC, LZ, GLZ, bitmap) are in-crate. Nothing else.
+  (JPEG, JPEG_ALPHA, MJPEG streams), `oxideav-opus` (Opus, optional `opus`
+  feature), `compcol` (LZ4, zlib); oxideav crates with
+  `default-features = false` so `oxideav-core` is never pulled in.
+  SPICE-specific codecs (QUIC, LZ, GLZ, bitmap) are in-crate. Nothing else.
 
 ## Sources of truth
 

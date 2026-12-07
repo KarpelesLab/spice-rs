@@ -11,7 +11,8 @@ changes.
 - **Dependencies — this list only, all pure Rust (KarpelesLab ecosystem):**
   - `purecrypto` — RSA-OAEP ticket auth (and TLS if ever needed)
   - `oxideav-*` — media decoding: `oxideav-mjpeg` (JPEG, JPEG_ALPHA, MJPEG
-    streams; `default-features = false`), and later other oxideav codec crates
+    streams), `oxideav-opus` (Opus decode/encode, `opus` feature) — always
+    `default-features = false` to skip oxideav-core — and later other oxideav codec crates
     for video streams (VP8/VP9/H.264/H.265) or PNG/BMP clipboard images
   - `compcol` — LZ4 and zlib/deflate (`default-features = false`, only the
     algorithms needed)
@@ -43,8 +44,9 @@ changes.
     workaround in `decode_linked_block`.
   - `oxideav-mjpeg`: fall back to the Annex K default Huffman tables for
     DHT-less MJPEG frames; `codec/jpeg.rs` injects them today.
-- VP8 / VP9 / H.264 / H.265 / Opus are passed through, not decoded, until
-  the oxideav crates on crates.io decode for real (they are scaffolds).
+- VP8 / VP9 / H.264 / H.265 are passed through, not decoded in-crate, until
+  each oxideav crate is verified against real encoder output (evaluation in
+  progress; read the published source, not the crate description).
 - The GLZ dictionary (and pixmap cache) is per display channel: each display
   channel announces its own ids in `DISPLAY_INIT` instead of sharing one
   dictionary across channels.
