@@ -7,9 +7,15 @@ checkboxes current as work lands.
 ## Hard rules
 
 - **One crate, pure Rust.** No `-sys` crates, no C, `#![forbid(unsafe_code)]`.
-- **Dependencies:** `purecrypto` only. Do not add another crate. Codecs (JPEG,
-  LZ4, inflate, …) are written in-crate. If something truly cannot be done
-  without a new dependency, stop and ask.
+- **Dependencies — this list only, all pure Rust (KarpelesLab ecosystem):**
+  - `purecrypto` — RSA-OAEP ticket auth (and TLS if ever needed)
+  - `oxideav-*` — media decoding: `oxideav-mjpeg` (JPEG, JPEG_ALPHA, MJPEG
+    streams; `default-features = false`), and later other oxideav codec crates
+    for video streams (VP8/VP9/H.264/H.265) or PNG/BMP clipboard images
+  - `compcol` — LZ4 and zlib/deflate (`default-features = false`, only the
+    algorithms needed)
+  SPICE-specific codecs that no crate provides (QUIC, LZ, GLZ, bitmap) are
+  written in-crate. Don't add anything else; if you think you need to, stop and ask.
 - **Edition 2024, MSRV 1.95.** Do not use std APIs newer than 1.95.
 - **Never panic on server input.** Bounds-check every length and offset. Cap
   allocations. No `unwrap`/indexing on wire data without a prior check.

@@ -33,7 +33,7 @@ src/
     msg/            typed parse/serialize per channel (main, display, inputs, cursor,
                     playback, record, port) — one enum per direction
   codec/            pure functions: &[u8] -> pixels, fuzzable, no protocol state
-    quic.rs  lz.rs  glz.rs  lz4.rs  jpeg.rs  inflate.rs  bitmap.rs  palette.rs
+    quic.rs  lz.rs  glz.rs  lz4.rs (compcol)  jpeg.rs (oxideav-mjpeg)  inflate.rs (compcol)  bitmap.rs
   image.rs          SpiceImage descriptor dispatch + ImageCache / PaletteCache / GlzDictionary
   canvas/           software rasteriser: Surface (BGRA), clip, rop, draw ops, copy_bits
   agent/            vdagent: message framing/chunking, tokens, caps, clipboard, monitors, file xfer
@@ -84,7 +84,8 @@ src/
 
 ## Phase 0 — scaffold `[x]`
 
-- [x] Cargo manifest (edition 2024, MSRV 1.95, version 0.0.0, no deps yet — purecrypto arrives with phase 1)
+- [x] Cargo manifest (edition 2024, MSRV 1.95, version 0.0.0)
+- Dependency policy: `purecrypto` (auth), `oxideav-*` (JPEG/MJPEG and other media), `compcol` (LZ4, zlib). SPICE-specific codecs (QUIC, LZ, GLZ, bitmap) are in-crate.
 - [x] CI (fmt, clippy `-D warnings`, test on linux/mac/windows, MSRV, docs), release-plz, dependabot
 - [x] README, CHANGELOG, LICENSE (E Shells 2021 + Karpelès Lab 2026), SECURITY.md
 - [x] QUIC test corpus copied from Go (`testdata/quic/`)
@@ -108,9 +109,9 @@ Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 - [ ] QUIC (port Go `quic/`, check against `quic.c`): RGB32, RGBA, RGB24, RGB16, GRAY. All 4 testdata files must pass. Go only enabled test1, so find out why 2–4 fail.
 - [ ] LZ: RGB32/RGBA/XXXA (ported), plus RGB24, RGB16, PLT1_LE/BE, PLT4_LE/BE, PLT8 (all TODO in Go). Header is big-endian.
 - [ ] GLZ: LZ variant whose back-references reach into earlier images through a shared window (`GlzDictionary`, keyed by image id, window sized from `DISPLAY_INIT` glz_dictionary_window_size). Advertise in DISPLAY_INIT only once this works.
-- [ ] ZLIB_GLZ: in-crate inflate (RFC 1950/1951, decode only, roughly 400 lines) feeding GLZ
-- [ ] LZ4 (`SPICE_IMAGE_TYPE_LZ4`): in-crate LZ4 block decoder with SPICE's per-row-chunk framing
-- [ ] JPEG: in-crate baseline + progressive-free decoder (the SPICE server emits baseline YCbCr 4:2:0/4:4:4 from libjpeg-turbo). Huffman, IDCT, upsampling. Also used for MJPEG streams.
+- [ ] ZLIB_GLZ: zlib inflate via `compcol` feeding GLZ
+- [ ] LZ4 (`SPICE_IMAGE_TYPE_LZ4`): `compcol` LZ4 with SPICE's framing
+- [ ] JPEG: `oxideav-mjpeg` (no default features) → BGRA. Also used for MJPEG streams.
 - [ ] JPEG_ALPHA: JPEG + LZ XXXA alpha plane, plus top-down flag
 - [ ] Bitmap: 1BIT_LE/BE, 4BIT_LE/BE, 8BIT (palette, inline or from cache), 16BIT (555), 24BIT, 32BIT (BGRX — Go wrongly treats it as RGBA), RGBA, 8BIT_A; bottom-up vs TOP_DOWN
 - [ ] Palette: inline palettes, `PAL_CACHE_ME` / `PAL_FROM_CACHE`, `INVAL_PALETTE` / `INVAL_ALL_PALETTES`
@@ -142,7 +143,7 @@ Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 - [ ] Clip (none/rects), applied to every op
 - [ ] Draw ops: FILL (solid and pattern brush, ropd, mask), COPY (src_area and scaling: nearest/interpolate), OPAQUE, BLEND, BLACKNESS, WHITENESS, INVERS, TRANSPARENT, ALPHA_BLEND, COMPOSITE, ROP3, COPY_BITS. Later: STROKE and TEXT (rare with QXL/virtio; send an event if unsupported).
 - [ ] `MONITORS_CONFIG` → handler
-- [ ] Streams: CREATE / DATA / DATA_SIZED / CLIP / DESTROY / DESTROY_ALL / ACTIVATE_REPORT + `STREAM_REPORT`. MJPEG is decoded and blitted with our JPEG decoder. VP8/VP9/H264/H265 frames are only advertised if the embedder registers a `VideoDecoder`; otherwise they pass through as raw frames.
+- [ ] Streams: CREATE / DATA / DATA_SIZED / CLIP / DESTROY / DESTROY_ALL / ACTIVATE_REPORT + `STREAM_REPORT`. MJPEG is decoded and blitted via `oxideav-mjpeg`. VP8/VP9/H264/H265 are decoded with the matching oxideav crates once they decode for real (they are scaffolds today), behind cargo features. Until then a codec is only advertised if the embedder registers a `VideoDecoder`.
 - [ ] `QUALITY_INDICATOR`, GL_SCANOUT/GL_DRAW: ignore (never advertise GL_SCANOUT)
 - [ ] Tests: synthetic draw sequences against expected framebuffers
 

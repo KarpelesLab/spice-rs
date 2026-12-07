@@ -23,9 +23,11 @@ yourself.
 
 - **One crate, pure Rust, `#![forbid(unsafe_code)]`.** No C libraries and no
   `-sys` crates.
-- **Minimal dependencies.** [`purecrypto`](https://crates.io/crates/purecrypto)
-  is the only dependency. SPICE ticket authentication needs its RSA-OAEP. Image
-  codecs (QUIC, LZ, GLZ, LZ4, JPEG, zlib) are implemented in-crate.
+- **Few, pure-Rust dependencies.** [`purecrypto`](https://crates.io/crates/purecrypto)
+  provides RSA-OAEP ticket auth. [`oxideav`](https://github.com/KarpelesLab/oxideav)
+  crates handle media decoding (JPEG / MJPEG, and later video codecs).
+  [`compcol`](https://crates.io/crates/compcol) provides LZ4 and zlib.
+  SPICE-specific codecs (QUIC, LZ, GLZ, bitmap) are implemented in-crate.
 - **No GUI, no audio device.** Display updates arrive as BGRA surfaces with
   dirty rectangles. Audio arrives as PCM or Opus packets stamped with media
   time. Input is sent through method calls.

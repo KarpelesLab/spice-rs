@@ -22,7 +22,7 @@ to receive them.
 ## Scope
 
 This crate parses untrusted input from the network: SPICE framing, image
-codecs (QUIC, LZ, GLZ, LZ4, JPEG, zlib), cursors and agent messages. Any panic,
+codecs (QUIC, LZ, GLZ, LZ4, JPEG, zlib — in-crate or via oxideav / compcol), cursors and agent messages. Any panic,
 out-of-bounds read, unbounded allocation or hang reachable from server-sent
 bytes is a security bug. It has **not** had a third-party audit.
 
