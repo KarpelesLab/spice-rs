@@ -16,6 +16,9 @@ checkboxes current as work lands.
     algorithms needed)
   SPICE-specific codecs that no crate provides (QUIC, LZ, GLZ, bitmap) are
   written in-crate. Don't add anything else; if you think you need to, stop and ask.
+- Judge a dependency's capabilities and API from its **crates.io release**
+  (`cargo info`, `~/.cargo/registry/src/*/<crate>-<ver>/`, docs.rs), never
+  from a local checkout under `~/projects`.
 - **Edition 2024, MSRV 1.95.** Do not use std APIs newer than 1.95.
 - **Never panic on server input.** Bounds-check every length and offset. Cap
   allocations. No `unwrap`/indexing on wire data without a prior check.
