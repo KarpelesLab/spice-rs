@@ -82,7 +82,8 @@ impl Surface {
     ///
     /// Everything is clipped to `bbox ∩ clip`. On `32_xRGB` surfaces the
     /// alpha bytes of the string's bounding box are then cleared like after
-    /// ALPHA_BLEND. Pattern brushes are treated as opaque. Glyph data shorter
+    /// ALPHA_BLEND, and that box is part of the returned damage. Pattern
+    /// brushes are treated as opaque. Glyph data shorter
     /// than its size is rejected before drawing; a `bpp` other than 1, 4 or
     /// 8 (vector glyphs) is [`Error::Unsupported`].
     pub fn text(&mut self, bbox: &Rect, clip: &Clip<'_>, text: &Text<'_>) -> Result<Option<Rect>> {
@@ -163,6 +164,11 @@ impl Surface {
         }
         if self.format() == SurfaceFormat::FMT_32_XRGB {
             self.clear_dest_alpha(&bounds);
+            // Report the box whose alpha may have changed, so callers that
+            // keep shown surfaces opaque (the display channel) fix it up.
+            if let Some(c) = bounds.intersect(&self.bounds()) {
+                dirty = Some(dirty.map_or(c, |o: Rect| o.union(&c)));
+            }
         }
         Ok(dirty)
     }
@@ -479,8 +485,12 @@ mod tests {
             },
             glyph(-3, 7, 65535, 1, &big),
         ];
-        let d = draw(&mut s, &text(&g, 8, 0x00ff_ffff)).unwrap();
+        let mut a = Surface::new(0, 8, 8, ARGB).unwrap();
+        let d = draw(&mut a, &text(&g, 8, 0x00ff_ffff)).unwrap();
         assert_eq!(d, Some(Rect::new(0, 7, 8, 8)));
+        // On 32_xRGB the damage includes the string box (alpha clearing).
+        let d = draw(&mut s, &text(&g, 8, 0x00ff_ffff)).unwrap();
+        assert_eq!(d, Some(Rect::new(0, 0, 8, 8)));
     }
 
     #[test]
