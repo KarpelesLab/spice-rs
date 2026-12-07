@@ -8,6 +8,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::wire::consts::ChannelType;
@@ -51,15 +53,55 @@ impl ChannelStream {
 
     /// Splits a TCP stream (`try_clone`), with `shutdown(Both)` as closer.
     /// Disables Nagle's algorithm: SPICE messages are latency sensitive.
+    ///
+    /// `shutdown` alone does not wake a `recv` already blocked on another
+    /// handle of the socket on every platform (Windows keeps it blocked
+    /// until the peer closes). The read half therefore polls with a short
+    /// socket read timeout and gives up once the closer has run.
     pub fn from_tcp(stream: TcpStream) -> io::Result<Self> {
         let _ = stream.set_nodelay(true);
         let reader = stream.try_clone()?;
+        reader.set_read_timeout(Some(TCP_READ_POLL))?;
         let closer = stream.try_clone()?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader = PollingReader {
+            inner: reader,
+            closed: closed.clone(),
+        };
         Ok(
             ChannelStream::new(Box::new(reader), Box::new(stream)).with_closer(move || {
+                closed.store(true, Ordering::Release);
                 let _ = closer.shutdown(Shutdown::Both);
             }),
         )
+    }
+}
+
+/// Read-timeout poll interval of [`ChannelStream::from_tcp`] readers.
+const TCP_READ_POLL: Duration = Duration::from_millis(100);
+
+/// A TCP read half with a socket read timeout: timeouts are retried until
+/// the channel's closer has run, then reported as `ConnectionAborted`.
+struct PollingReader {
+    inner: TcpStream,
+    closed: Arc<AtomicBool>,
+}
+
+impl Read for PollingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            match self.inner.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                r => return r,
+            }
+        }
     }
 }
 
@@ -130,5 +172,58 @@ impl Connector for TcpConnector {
             }
         };
         ChannelStream::from_tcp(stream)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    /// Models Windows, where `shutdown` does not wake a blocked `recv`:
+    /// only the closed flag is set (no shutdown) while the peer stays open
+    /// and silent, and the read must still return promptly.
+    #[test]
+    fn polling_reader_exits_on_close_flag_alone() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        client.set_read_timeout(Some(TCP_READ_POLL)).unwrap();
+        let closed = Arc::new(AtomicBool::new(false));
+        let mut reader = PollingReader {
+            inner: client,
+            closed: closed.clone(),
+        };
+        let t = std::thread::spawn(move || {
+            let start = Instant::now();
+            let r = reader.read(&mut [0u8; 16]);
+            (r.map_err(|e| e.kind()), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        closed.store(true, Ordering::Release);
+        let (r, elapsed) = t.join().unwrap();
+        assert_eq!(r, Err(io::ErrorKind::ConnectionAborted));
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// Data that arrives between poll timeouts is delivered intact.
+    #[test]
+    fn polling_reader_delivers_late_data() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream =
+            ChannelStream::from_tcp(TcpStream::connect(listener.local_addr().unwrap()).unwrap())
+                .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut reader = stream.reader;
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 5];
+            reader.read_exact(&mut buf).map(|()| buf)
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        peer.write_all(b"he").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        peer.write_all(b"llo").unwrap();
+        assert_eq!(&t.join().unwrap().unwrap(), b"hello");
     }
 }
