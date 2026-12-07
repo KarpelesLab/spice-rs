@@ -50,7 +50,7 @@ fn connect_init_and_channel_list() {
         main.send(&main_msg::uuid([7; 16]));
         main.send(&main_msg::channels_list(&[
             chan(ChannelType::DISPLAY, 0),
-            chan(ChannelType::INPUTS, 0),
+            chan(ChannelType::SMARTCARD, 0),
         ]));
         main
     });
@@ -69,7 +69,7 @@ fn connect_init_and_channel_list() {
         id: 0
     }));
     assert!(ev.contains(&Event::ChannelSkipped {
-        channel: ChannelType::INPUTS,
+        channel: ChannelType::SMARTCARD,
         id: 0
     }));
     assert!(ev.contains(&Event::SessionInit {

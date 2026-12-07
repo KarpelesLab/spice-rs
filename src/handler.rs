@@ -36,8 +36,8 @@ use crate::LinkError;
 use crate::agent::{ClipboardFormat, ClipboardSelection, FileXferError, MonConfig};
 use crate::pixmap::Pixmap;
 use crate::wire::consts::{
-    AudioDataMode, AudioFmt, ChannelType, MouseMode, NotifySeverity, NotifyVisibility, SurfaceFmt,
-    VideoCodecType,
+    AudioDataMode, AudioFmt, ChannelType, KeyboardModifierFlags, MouseMode, NotifySeverity,
+    NotifyVisibility, SurfaceFmt, VideoCodecType,
 };
 use crate::wire::types::{ChannelWait, Head, Rect};
 
@@ -509,6 +509,18 @@ pub enum Event {
         current: MouseMode,
         /// Modes the server allows.
         supported: MouseMode,
+    },
+    /// The guest's keyboard lock-key (LED) state, from the inputs channel
+    /// (`INIT` and `KEY_MODIFIERS`). Also available as
+    /// [`Inputs::modifiers`](crate::client::Inputs::modifiers).
+    KeyboardModifiers(KeyboardModifierFlags),
+    /// Cursor trail settings (`CURSOR_INIT` / `CURSOR_TRAIL`; a length of 0
+    /// means no trail).
+    CursorTrail {
+        /// Number of trail cursors.
+        length: u16,
+        /// Trail frequency.
+        frequency: u16,
     },
     /// The VM name (`MAIN_NAME`).
     Name(String),
