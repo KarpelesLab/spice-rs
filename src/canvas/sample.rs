@@ -98,6 +98,12 @@ pub(crate) fn sample_fixed(
     }
 }
 
+/// The fixed-point image of a pixel-centre offset (0.5) under scale `f`,
+/// rounded like pixman's `pixman_transform_point_3d`.
+fn half(f: i64) -> i64 {
+    ((i128::from(f) * 32768 + 0x8000) >> 16) as i64
+}
+
 /// Scales `src_area` of a source onto a destination box, mirroring
 /// spice-common's `__scale_image` (pixman scale transform, `REPEAT_NONE`).
 pub(crate) struct Scaler<'a> {
@@ -123,9 +129,9 @@ impl<'a> Scaler<'a> {
             src,
             dest_x: i64::from(dest.left),
             dest_y: i64::from(dest.top),
-            x0: i64::from(src_area.left) * 65536 + ((fsx * 32768 + 0x8000) >> 16),
+            x0: i64::from(src_area.left) * 65536 + half(fsx),
             fsx,
-            y0: i64::from(src_area.top) * 65536 + ((fsy * 32768 + 0x8000) >> 16),
+            y0: i64::from(src_area.top) * 65536 + half(fsy),
             fsy,
             bilinear: mode != ScaleMode::NEAREST,
         }

@@ -4,7 +4,7 @@
 //! pure Rust. The display channel converts wire messages into the parameter
 //! types here and calls the draw methods on a [`Surface`] (usually obtained
 //! from a [`Canvas`]). Images are decoded elsewhere; draw ops take already
-//! decoded [`Pixmap`](crate::Pixmap)s. When a command's source is another
+//! decoded [`Pixmap`]s. When a command's source is another
 //! surface, use [`Canvas::source`] / [`Canvas::alpha_source`] /
 //! [`Canvas::snapshot`] to get a pixmap for it.
 //!
@@ -145,3 +145,6 @@ impl Canvas {
         Some((p, r))
     }
 }
+
+#[cfg(test)]
+mod tests;
