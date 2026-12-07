@@ -17,8 +17,6 @@ window, an audio device or an input device, so you can use it for headless
 automation, screenshotting, recording, proxies or a GUI that you write
 yourself.
 
-> **Status:** `0.0.0` — scaffold only. See [PLAN.md](PLAN.md) for the roadmap.
-
 ## Design principles
 
 - **One crate, pure Rust, `#![forbid(unsafe_code)]`.** No C libraries and no
@@ -108,20 +106,73 @@ qemu-system-x86_64 -nodefaults -vga qxl -display none -m 256 \
 The `Interop` CI workflow runs these examples against QEMU on every push,
 with and without a password.
 
-## Planned feature set
+## Features
 
-| Area | Go upstream | spice-rs target |
+| Area | spice-rs | Go upstream |
 |---|---|---|
-| Link / ticket auth / mini-header | ✔ | ✔ |
-| Display (primary surface, LZ/QUIC/JPEG) | partial | all surfaces, all image codecs, caches |
-| Video streams | ✘ | MJPEG decoded; other codecs passed through |
-| Inputs (client mouse mode, keyboard) | ✔ | + server mouse mode, wheel, LEDs |
-| Cursor | alpha only | all cursor types + cache |
-| Clipboard (vdagent) | ✔ | ✔ |
-| Monitor config / resize | ✔ | ✔ multi-monitor |
-| Audio playback / record | PortAudio + Opus | PCM / Opus frames to the caller (no device) |
-| File transfer | ✘ (broken) | vdagent `FILE_XFER` on the main channel |
-| WebDAV folder sharing, USB, smartcard | ✘ | later / out of scope |
+| Link | Ticket auth (RSA-OAEP), mini header, full multi-word capability negotiation | Ticket auth, mini header |
+| Channels | Every listed channel of every id (multi-head) | Display / cursor id 0 only |
+| Display surfaces | All surfaces and formats (`32_xRGB`, `32_ARGB`, `16_555`, `16_565`, `8_A`, `1_A`), clipping, `MARK` / `RESET` / `MODE` | Partial |
+| Draw commands | All of them: `FILL`, `COPY` (with scaling), `OPAQUE`, `BLEND`, `BLACKNESS` / `WHITENESS` / `INVERS`, `TRANSPARENT`, `ALPHA_BLEND`, `ROP3`, `STROKE`, `TEXT` (raster glyphs), every `COMPOSITE` operator, `COPY_BITS` | `FILL`, `COPY` |
+| Image encodings | QUIC (all types), LZ (all formats), GLZ, ZLIB_GLZ, LZ4, JPEG, JPEG_ALPHA, all bitmap formats, `SURFACE` | LZ RGB32 / RGBA, QUIC RGB32, JPEG, JPEG_ALPHA, 32-bit bitmaps |
+| Caches | Pixmap cache (lossy / lossless), palette cache, GLZ dictionary | Partial |
+| Video streams | MJPEG decoded and drawn at its presentation time, with stream reports; VP8 / VP9 / H.264 / H.265 frames passed to the embedder; preferred codec / compression | ✘ |
+| Inputs | Scancodes (incl. `E0` keys, Pause), modifiers and LED state, client and server mouse modes, all 7 buttons, wheel, motion flow control | Client mouse mode, keyboard |
+| Cursor | Every type (`ALPHA`, `MONO`, `COLOR4`…`COLOR32`), cache, position, hide | Alpha only |
+| Clipboard (vdagent) | Grab / request / release, selections, grab serial, blocking `request_clipboard` | Basic, broken selection byte |
+| Monitors | Multi-monitor `MONITORS_CONFIG` with positions, server monitor layout reported | ✔ |
+| Audio playback / record | Raw PCM or Opus packets (pass-through, opt-in), volume, mute, latency, record pull source, jitter buffer helper; no device | PortAudio + Opus |
+| File transfer | vdagent `FILE_XFER` on the main channel, any `Read` source, progress, cancel, detailed errors | Broken |
+| Port channels | Named byte pipes (`spiceport`), LZ4 `COMPRESSED_DATA` | ✘ |
+| WebDAV folder sharing | Client-side connection mux; you bring the WebDAV server | ✘ |
+| Diagnostics | Typed `Event`s through `EventHandler`, no logging dependency | `log.Printf` |
+
+## Not supported
+
+- USB redirection
+- Smartcard
+- SASL authentication
+- Seamless migration (migration messages are reported as events)
+- GL scanout (`GL_SCANOUT` is never advertised)
+- Audio / video device I/O and any GUI, by design
+- Decoding of VP8, VP9, H.264, H.265 and Opus. These are passed through to
+  your handlers (and only advertised to the server if you say you decode
+  them). They will be decoded in-crate once the corresponding
+  [oxideav](https://github.com/OxideAV) crates decode for real: as of this
+  writing, `oxideav-vp8` 0.2.10, `oxideav-vp9` 0.0.15, `oxideav-h265` 0.0.19
+  and `oxideav-opus` 0.0.15 on crates.io are scaffolds, and `oxideav-h264`
+  0.1.12 has no decode functionality yet.
+
+## Differences from the Go library
+
+The Go code defines the intended behaviour and API shape, but the wire format
+was taken from the SPICE protocol definitions. These Go bugs and gaps are fixed here:
+
+- **File transfer** used the WebDAV channel and a `u32` size. spice-rs speaks
+  vdagent `FILE_XFER_START` / `STATUS` / `DATA` on the main channel with a
+  `u64` size.
+- **Agent message reassembly** was broken: it checked the length before
+  appending a chunk and compared the size against a length that included the
+  header. spice-rs reassembles messages split over any number of `AGENT_DATA`
+  messages, and several messages in one `AGENT_DATA`.
+- **Clipboard with the selection capability:** Go wrote the format where the
+  selection byte belongs.
+- **`32BIT` bitmaps** went through the `RGBA` path (and `RGBA` lost its
+  alpha). spice-rs decodes `32BIT` as BGRX and `RGBA` with its alpha.
+- **`caps_offset`** in the link reply was ignored; Go assumed the
+  capabilities follow the fixed part.
+- **Capabilities** were only checked in word 0, and only the channel caps
+  were intersected. spice-rs negotiates common and channel caps over all
+  words.
+- **Mouse button mask** was off by one (`1 << button` instead of
+  `1 << (button - 1)`).
+- **Display and cursor channels with id > 0** were skipped, so multi-head
+  guests only showed the first head.
+- **`PONG`** echoed the whole `PING` payload, padding included; spice-rs
+  echoes only the id and timestamp.
+- **Codec coverage:** QUIC RGB16 / RGBA / GRAY (Go only ever passed the
+  first of its four test vectors) and the LZ RGB24, RGB16 and palette
+  formats were missing.
 
 ## License
 
