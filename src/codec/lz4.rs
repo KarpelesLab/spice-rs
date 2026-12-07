@@ -17,7 +17,7 @@
 //!
 //! The LZ4 block decoding itself is done by [`compcol`]. compcol 0.8 does not
 //! publicly expose a "decode with prefix dictionary" entry point (its
-//! `decode_block_append` is crate-private), so [`decode_linked_block`] feeds
+//! `decode_block_append` is crate-private), so `decode_linked_block` feeds
 //! the history to [`compcol::lz4::block::decode_block`] by splicing it into
 //! the block's first literal run; see there.
 
