@@ -41,10 +41,12 @@ enum Kind {
     Pcm,
     Opus,
     /// A 48 kHz stereo 1 kHz tone, in uneven fragments.
+    #[cfg(feature = "opus")]
     Tone,
 }
 
 /// Sample `i` (per channel) of the [`Kind::Tone`] signal.
+#[cfg(feature = "opus")]
 fn tone(i: usize) -> i16 {
     let t = i as f64 / 48_000.0;
     ((t * 2.0 * std::f64::consts::PI * 1000.0).sin() * 8000.0) as i16
@@ -104,6 +106,7 @@ impl AudioSource for Source {
         Some(match self.kind {
             Kind::Pcm => RecordData::Pcm(vec![n, -n]),
             Kind::Opus => RecordData::Opus(vec![0xfc, n as u8]),
+            #[cfg(feature = "opus")]
             Kind::Tone => {
                 // 200 or 280 frames: 480 every two calls, never aligned.
                 let start = (self.n as usize - 1) / 2 * 480 + (self.n as usize - 1) % 2 * 200;
@@ -388,8 +391,10 @@ fn opus_vector(name: &str) -> (Vec<Vec<u8>>, Vec<i16>) {
     }
     let pcm = std::fs::read(format!("{dir}{name}.pcm")).unwrap();
     let pcm = pcm
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
         .collect();
     (packets, pcm)
 }
