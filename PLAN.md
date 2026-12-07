@@ -92,29 +92,29 @@ src/
 
 ## Phase 1 — wire core & link (Go: `conn.go`, `const.go`, `types.go`, `error.go`, `caps.go`, `primitives.go`)
 
-- [ ] `wire::reader`/`writer`: checked cursor; `ptr`-style fields (offset from message start) resolved with bounds checks
-- [ ] Constants: channel types, common msgs, per-channel msg ids, all caps from `enums.h`/`spice.proto`
-- [ ] Link: build `SpiceLinkMess` (magic `REDQ`, 2.2, conn id, caps); parse `SpiceLinkReply` (error, 162-byte SPKI, caps). Read caps **at `caps_offset`**; Go ignores the offset.
-- [ ] Add the `purecrypto` dependency (spec in the `Cargo.toml` comment)
-- [ ] Auth: `RsaPublicKey::from_spki_der` + `encrypt_oaep::<Sha1>` with an OS RNG. Truncate or reject a password longer than the OAEP limit (86 bytes). Read the 4-byte link result.
-- [ ] Caps negotiation: common caps (MINI_HEADER, AUTH_SPICE, PROTOCOL_AUTH_SELECTION) and the per-channel intersection. Fix Go: it only ANDs channel caps and checks only word 0.
-- [ ] Framing: full header (serial u64, type u16, size u32, sub_list u32) and mini header (type u16, size u32). Bounds-checked sub-message lists. Max message size limit (configurable, default 10 MiB as in Go). Outgoing serial counter.
-- [ ] Common message handling in `conn`: SET_ACK → ACK_SYNC + ack window; PING → PONG (echo id + timestamp, not the payload); NOTIFY → event; DISCONNECTING; WAIT_FOR_CHANNELS (honour or ignore with an event); MIGRATE* → event/unsupported
-- [ ] Tests: golden byte vectors for link mess/reply; a mock server over `TcpListener` on 127.0.0.1:0 with a real RSA-1024 key (purecrypto keygen in the test) doing the full handshake
+- [x] `wire::reader`/`writer`: checked cursor; `ptr`-style fields (offset from message start) resolved with bounds checks
+- [x] Constants: channel types, common msgs, per-channel msg ids, all caps from `enums.h`/`spice.proto`
+- [x] Link: build `SpiceLinkMess` (magic `REDQ`, 2.2, conn id, caps); parse `SpiceLinkReply` (error, 162-byte SPKI, caps). Read caps **at `caps_offset`**; Go ignores the offset.
+- [x] Add the `purecrypto` dependency (spec in the `Cargo.toml` comment)
+- [x] Auth: `RsaPublicKey::from_spki_der` + `encrypt_oaep::<Sha1>` with an OS RNG. Truncate or reject a password longer than the OAEP limit (86 bytes). Read the 4-byte link result.
+- [x] Caps negotiation: common caps (MINI_HEADER, AUTH_SPICE, PROTOCOL_AUTH_SELECTION) and the per-channel intersection. Fix Go: it only ANDs channel caps and checks only word 0.
+- [x] Framing: full header (serial u64, type u16, size u32, sub_list u32) and mini header (type u16, size u32). Bounds-checked sub-message lists. Max message size limit (configurable, default 10 MiB as in Go). Outgoing serial counter.
+- [~] Common message handling in `conn` (sans-I/O `wire::msg::common::CommonState` done; wiring is phase 3): SET_ACK → ACK_SYNC + ack window; PING → PONG (echo id + timestamp, not the payload); NOTIFY → event; DISCONNECTING; WAIT_FOR_CHANNELS (honour or ignore with an event); MIGRATE* → event/unsupported
+- [x] Tests: golden byte vectors for link mess/reply; a mock server over `TcpListener` on 127.0.0.1:0 with a real RSA-1024 key (purecrypto keygen in the test) doing the full handshake
 
 ## Phase 2 — image codecs (Go: `lz.go`, `quic/`, `bitmap.go`, `image.go`)
 
 Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 
-- [ ] QUIC (port Go `quic/`, check against `quic.c`): RGB32, RGBA, RGB24, RGB16, GRAY. All 4 testdata files must pass. Go only enabled test1, so find out why 2–4 fail.
-- [ ] LZ: RGB32/RGBA/XXXA (ported), plus RGB24, RGB16, PLT1_LE/BE, PLT4_LE/BE, PLT8 (all TODO in Go). Header is big-endian.
-- [ ] GLZ: LZ variant whose back-references reach into earlier images through a shared window (`GlzDictionary`, keyed by image id, window sized from `DISPLAY_INIT` glz_dictionary_window_size). Advertise in DISPLAY_INIT only once this works.
-- [ ] ZLIB_GLZ: zlib inflate via `compcol` feeding GLZ
-- [ ] LZ4 (`SPICE_IMAGE_TYPE_LZ4`): `compcol` LZ4 with SPICE's framing
-- [ ] JPEG: `oxideav-mjpeg` (no default features) → BGRA. Also used for MJPEG streams.
+- [x] QUIC (port Go `quic/`, check against `quic.c`): RGB32, RGBA, RGB24, RGB16, GRAY. All 4 testdata files must pass. Go only enabled test1, so find out why 2–4 fail.
+- [x] LZ: RGB32/RGBA/XXXA (ported), plus RGB24, RGB16, PLT1_LE/BE, PLT4_LE/BE, PLT8 (all TODO in Go). Header is big-endian.
+- [x] GLZ: LZ variant whose back-references reach into earlier images through a shared window (`GlzDictionary`, keyed by image id, window sized from `DISPLAY_INIT` glz_dictionary_window_size). Advertise in DISPLAY_INIT only once this works.
+- [x] ZLIB_GLZ: zlib inflate via `compcol` feeding GLZ
+- [x] LZ4 (`SPICE_IMAGE_TYPE_LZ4`): `compcol` LZ4 with SPICE's framing
+- [x] JPEG: `oxideav-mjpeg` (no default features) → BGRA. Also used for MJPEG streams.
 - [ ] JPEG_ALPHA: JPEG + LZ XXXA alpha plane, plus top-down flag
-- [ ] Bitmap: 1BIT_LE/BE, 4BIT_LE/BE, 8BIT (palette, inline or from cache), 16BIT (555), 24BIT, 32BIT (BGRX — Go wrongly treats it as RGBA), RGBA, 8BIT_A; bottom-up vs TOP_DOWN
-- [ ] Palette: inline palettes, `PAL_CACHE_ME` / `PAL_FROM_CACHE`, `INVAL_PALETTE` / `INVAL_ALL_PALETTES`
+- [x] Bitmap: 1BIT_LE/BE, 4BIT_LE/BE, 8BIT (palette, inline or from cache), 16BIT (555), 24BIT, 32BIT (BGRX — Go wrongly treats it as RGBA), RGBA, 8BIT_A; bottom-up vs TOP_DOWN
+- [~] (`codec::bitmap::Palette` done; cache in image dispatch) Palette: inline palettes, `PAL_CACHE_ME` / `PAL_FROM_CACHE`, `INVAL_PALETTE` / `INVAL_ALL_PALETTES`
 - [ ] Image descriptor dispatch, plus `ImageCache` honouring `CACHE_ME`, `FROM_CACHE`, `FROM_CACHE_LOSSLESS`, `CACHE_REPLACE_ME`, `INVAL_LIST`, `INVAL_ALL_PIXMAPS`, and `SURFACE` images (draw from another surface)
 
 ## Phase 3 — client runtime & main channel (Go: `client.go`, `ch-main.go`)
@@ -128,13 +128,15 @@ Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 
 ## Phase 4 — vdagent (Go: `ch-main.go` agent half)
 
-- [ ] Agent message framing: `VDAgentMessage` header (protocol, type, opaque, size). Split outgoing messages into `VD_AGENT_MAX_DATA_SIZE` (2048) chunks. **Reassemble** incoming messages correctly (Go's reassembly is broken: it checks length before appending, and compares size against a length that includes the header).
-- [ ] Tokens: client→agent tokens gate sending; return server tokens per *SPICE message* received, not per agent message
-- [ ] `ANNOUNCE_CAPABILITIES` (send and parse, multi-word caps), `REPLY`
-- [ ] Clipboard: GRAB / REQUEST / CLIPBOARD / RELEASE, with and without the `CLIPBOARD_SELECTION` cap, `CLIPBOARD_GRAB_SERIAL`, `MAX_CLIPBOARD`. Fix Go: `sendClipboard` writes the format where the selection byte belongs. API: a blocking `request_clipboard(sel, fmt, timeout)` plus handler callbacks.
-- [ ] `MONITORS_CONFIG` (multi-monitor, with position cap), `DISPLAY_CONFIG`
-- [ ] **File transfer** via `VD_AGENT_FILE_XFER_START` (keyfile `[vdagent-file-xfer]` name/size) → `STATUS` (CAN_SEND_DATA / … / detailed errors) → `DATA` (id u32, **size u64**, data). It is cancellable and reports progress through `FileTransferHandler`. It takes a `Read` source, not just a path. This replaces Go's `ch-webdav.go`, which sent these messages on the wrong channel with a u32 size.
-- [ ] `GRAPHICS_DEVICE_INFO`, `AUDIO_VOLUME_SYNC`, `CLIENT_DISCONNECTED` — parse and send to `on_event`
+The sans-I/O state machines in `src/agent/` are done. What remains is wiring them to the main channel and the handler API.
+
+- [x] Agent message framing: `VDAgentMessage` header (protocol, type, opaque, size). Split outgoing messages into `VD_AGENT_MAX_DATA_SIZE` (2048) chunks. **Reassemble** incoming messages correctly (Go's reassembly is broken: it checks length before appending, and compares size against a length that includes the header).
+- [x] Tokens: client→agent tokens gate sending; return server tokens per *SPICE message* received, not per agent message
+- [x] `ANNOUNCE_CAPABILITIES` (send and parse, multi-word caps), `REPLY`
+- [~] Clipboard: GRAB / REQUEST / CLIPBOARD / RELEASE, with and without the `CLIPBOARD_SELECTION` cap, `CLIPBOARD_GRAB_SERIAL`, `MAX_CLIPBOARD`. Fix Go: `sendClipboard` writes the format where the selection byte belongs. API: a blocking `request_clipboard(sel, fmt, timeout)` plus handler callbacks.
+- [x] `MONITORS_CONFIG` (multi-monitor, with position cap), `DISPLAY_CONFIG`
+- [x] **File transfer** via `VD_AGENT_FILE_XFER_START` (keyfile `[vdagent-file-xfer]` name/size) → `STATUS` (CAN_SEND_DATA / … / detailed errors) → `DATA` (id u32, **size u64**, data). It is cancellable and reports progress through `FileTransferHandler`. It takes a `Read` source, not just a path. This replaces Go's `ch-webdav.go`, which sent these messages on the wrong channel with a u32 size.
+- [~] `GRAPHICS_DEVICE_INFO`, `AUDIO_VOLUME_SYNC`, `CLIENT_DISCONNECTED` — parse and send to `on_event`
 
 ## Phase 5 — display channel & canvas (Go: `ch-display.go`)
 
