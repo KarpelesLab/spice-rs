@@ -1,0 +1,122 @@
+[package]
+name = "spice-rs-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Shared helpers for the targets (byte cursor, seed builders).
+[lib]
+name = "fuzz_util"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+spice-rs = { path = ".." }
+
+# Standalone workspace: never part of the main crate's build.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "frame_header"
+path = "fuzz_targets/frame_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link_reply"
+path = "fuzz_targets/link_reply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "msg_display"
+path = "fuzz_targets/msg_display.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "msg_channels"
+path = "fuzz_targets/msg_channels.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_decode"
+path = "fuzz_targets/image_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_quic"
+path = "fuzz_targets/codec_quic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_lz"
+path = "fuzz_targets/codec_lz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_glz"
+path = "fuzz_targets/codec_glz.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_lz4"
+path = "fuzz_targets/codec_lz4.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_jpeg"
+path = "fuzz_targets/codec_jpeg.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_bitmap"
+path = "fuzz_targets/codec_bitmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "agent_stream"
+path = "fuzz_targets/agent_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cursor"
+path = "fuzz_targets/cursor.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "canvas_ops"
+path = "fuzz_targets/canvas_ops.rs"
+test = false
+doc = false
+bench = false

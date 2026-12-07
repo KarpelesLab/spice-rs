@@ -1,0 +1,81 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time per target (seconds)
+        default: "120"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - frame_header
+          - link_reply
+          - msg_display
+          - msg_channels
+          - image_decode
+          - codec_quic
+          - codec_lz
+          - codec_glz
+          - codec_lz4
+          - codec_jpeg
+          - codec_bitmap
+          - agent_stream
+          - cursor
+          - canvas_ops
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust (nightly, for cargo-fuzz)
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+          key: fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      # Seed corpus built from testdata/ by the robustness test's generator.
+      - name: Seed corpus
+        run: SPICE_FUZZ_WRITE_SEEDS=fuzz/corpus cargo test --test robustness write_seed_corpus
+
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+          SECONDS_PER_TARGET: ${{ github.event.inputs.seconds || '120' }}
+        run: >
+          cargo fuzz run "$TARGET" --
+          -max_total_time="$SECONDS_PER_TARGET"
+          -rss_limit_mb=2048
+          -timeout=10
+
+      - name: Upload crashes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
