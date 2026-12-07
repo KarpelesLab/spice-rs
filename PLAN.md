@@ -140,12 +140,12 @@ Done: the sans-I/O state machines in `src/agent/`, wired to the main channel (`c
 
 ## Phase 5 — display channel & canvas (Go: `ch-display.go`)
 
-Done: `canvas/` (surfaces, clip, every draw op except STROKE/TEXT; COMPOSITE without SATURATE, disjoint/conjoint ops or blend modes), `wire::msg::display` (all messages), and `image/`. Remaining: the channel itself wiring these together.
+Done: `canvas/` (every draw op including STROKE, TEXT and all pixman COMPOSITE operators; convolution filters are unsupported because SPICE sends no kernel), `wire::msg::display`, `image/`, and the channel (`client::display`).
 
 - [x] `DISPLAY_INIT` (cache size, glz window), `PREFERRED_COMPRESSION`, `PREFERRED_VIDEO_CODEC_TYPE`; advertise only caps we implement
 - [x] Surfaces: `SURFACE_CREATE` / `SURFACE_DESTROY` for all ids and formats (32_xRGB, 32_ARGB, 16_555, 16_565, 8_A, 1_A). `MODE`, `RESET`, `MARK`.
 - [x] Clip (none/rects), applied to every op
-- [~] Draw ops (all except STROKE/TEXT): FILL (solid and pattern brush, ropd, mask), COPY (src_area and scaling: nearest/interpolate), OPAQUE, BLEND, BLACKNESS, WHITENESS, INVERS, TRANSPARENT, ALPHA_BLEND, COMPOSITE, ROP3, COPY_BITS. Later: STROKE and TEXT (rare with QXL/virtio; send an event if unsupported).
+- [x] Draw ops: FILL (solid and pattern brush, ropd, mask), COPY (src_area and scaling: nearest/interpolate), OPAQUE, BLEND, BLACKNESS, WHITENESS, INVERS, TRANSPARENT, ALPHA_BLEND, COMPOSITE, ROP3, COPY_BITS. Later: STROKE and TEXT (rare with QXL/virtio; send an event if unsupported).
 - [x] `MONITORS_CONFIG` → handler
 - [x] Streams: CREATE / DATA / DATA_SIZED / CLIP / DESTROY / DESTROY_ALL / ACTIVATE_REPORT + `STREAM_REPORT`. MJPEG is decoded and blitted via `oxideav-mjpeg`. VP8/VP9/H264/H265 are decoded with the matching oxideav crates once they decode for real (they are scaffolds today), behind cargo features. Until then a codec is only advertised if the embedder registers a `VideoDecoder`.
 - [x] `QUALITY_INDICATOR`, GL_SCANOUT/GL_DRAW: ignore (never advertise GL_SCANOUT)
