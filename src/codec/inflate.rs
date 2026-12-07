@@ -13,11 +13,9 @@ use crate::{Error, Result};
 /// by the stream. A stream that ends short of `expected_len`, is corrupt, or
 /// fails its Adler-32 check is an [`Error::Codec`].
 pub fn zlib_decompress(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let out = compcol::vec::decompress_to_vec_capped::<compcol::zlib::Zlib>(
-        data,
-        expected_len as u64,
-    )
-    .map_err(|e| Error::codec(format!("zlib: {e}")))?;
+    let out =
+        compcol::vec::decompress_to_vec_capped::<compcol::zlib::Zlib>(data, expected_len as u64)
+            .map_err(|e| Error::codec(format!("zlib: {e}")))?;
     if out.len() != expected_len {
         return Err(Error::codec(format!(
             "zlib: inflated {} bytes, expected {expected_len}",
