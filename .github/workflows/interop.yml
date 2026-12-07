@@ -1,0 +1,130 @@
+name: Interop
+
+# Runs the examples against a real QEMU SPICE server: a diskless VM whose
+# SeaBIOS text screen on the QXL VGA gives a non-black frame without any
+# guest image. One server without a password, one with a ticket.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PASSWORD: hunter2
+
+jobs:
+  qemu:
+    name: QEMU SPICE interop
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: interop
+
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          # The SPICE server and the QXL device are loadable modules packaged
+          # separately from the emulator on Ubuntu.
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-modules-spice
+          qemu-system-x86_64 --version
+          qemu-system-x86_64 -device help | grep -i qxl
+
+      - name: Build examples
+        run: cargo build --examples
+
+      - name: Start QEMU
+        run: |
+          major=$(qemu-system-x86_64 --version | sed -n 's/^QEMU emulator version \([0-9]*\)\..*/\1/p')
+          echo "QEMU major version: $major"
+          # `-spice password=` was deprecated in 7.0 (in favour of
+          # `password-secret=`) and later removed.
+          if [ "${major:-0}" -ge 7 ]; then
+            ticket="password-secret=sec0 -object secret,id=sec0,data=$PASSWORD"
+          else
+            ticket="password=$PASSWORD"
+          fi
+          common="-nodefaults -vga qxl -display none -m 256 -machine accel=tcg"
+          # shellcheck disable=SC2086
+          nohup qemu-system-x86_64 $common \
+            -spice port=5930,addr=127.0.0.1,disable-ticketing=on \
+            > qemu-open.log 2>&1 &
+          echo $! > qemu-open.pid
+          # shellcheck disable=SC2086
+          nohup qemu-system-x86_64 $common \
+            -spice port=5931,addr=127.0.0.1,$ticket \
+            > qemu-ticket.log 2>&1 &
+          echo $! > qemu-ticket.pid
+          for port in 5930 5931; do
+            for _ in $(seq 60); do
+              if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+                echo "port $port is up"
+                continue 2
+              fi
+              sleep 1
+            done
+            echo "QEMU did not open port $port"
+            cat qemu-open.log qemu-ticket.log
+            exit 1
+          done
+
+      - name: info (no password)
+        run: cargo run -q --example info -- 127.0.0.1:5930
+
+      - name: screenshot (no password)
+        run: cargo run -q --example screenshot -- 127.0.0.1:5930 --wait-nonblack --timeout 60 --out shot-open.ppm
+
+      - name: info (password)
+        run: cargo run -q --example info -- 127.0.0.1:5931 --password "$PASSWORD"
+
+      - name: screenshot (password)
+        run: cargo run -q --example screenshot -- 127.0.0.1:5931 --password "$PASSWORD" --wait-nonblack --timeout 60 --out shot-ticket.ppm
+
+      - name: Wrong password is rejected
+        run: |
+          for pw in wrong-password ""; do
+            set +e
+            cargo run -q --example info -- 127.0.0.1:5931 --password "$pw" 2> err.txt
+            status=$?
+            set -e
+            cat err.txt
+            # The examples exit with 3 when the link fails with PERMISSION_DENIED.
+            if [ "$status" -ne 3 ] || ! grep -q "permission denied" err.txt; then
+              echo "expected a permission-denied failure for password '$pw' (exit $status)"
+              exit 1
+            fi
+          done
+
+      - name: Stop QEMU
+        if: always()
+        run: |
+          for f in qemu-open.pid qemu-ticket.pid; do
+            [ -f "$f" ] && kill "$(cat "$f")" 2>/dev/null || true
+          done
+          cat qemu-open.log qemu-ticket.log 2>/dev/null || true
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: interop-screenshots
+          path: |
+            shot-*.ppm
+            qemu-*.log
+          if-no-files-found: warn
