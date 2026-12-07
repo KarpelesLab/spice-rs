@@ -18,7 +18,10 @@ all-features = true
 name = "spice"
 
 [features]
-default = []
+default = ["opus"]
+# Opus playback decoding and record encoding (oxideav-opus). Without it,
+# Opus is only offered when the audio handler opts in to raw Opus.
+opus = ["dep:oxideav-opus"]
 
 [dependencies]
 # RSA-OAEP(SHA-1) ticket encryption to the server's 1024-bit SPKI key.
@@ -27,3 +30,7 @@ purecrypto = { version = "0.10.8", default-features = false, features = ["std", 
 oxideav-mjpeg = { version = "0.1.16", default-features = false }
 # LZ4 (SPICE_IMAGE_TYPE_LZ4) and zlib (ZLIB_GLZ_RGB) decompression.
 compcol = { version = "0.8.1", default-features = false, features = ["lz4", "zlib", "alloc"] }
+# Opus decode (playback) and encode (record), behind the `opus` feature.
+# Has no feature to drop oxideav-core, which pulls in bytemuck, serde_json
+# and thiserror.
+oxideav-opus = { version = "0.0.16", optional = true }
