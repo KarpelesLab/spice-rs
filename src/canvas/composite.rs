@@ -1,19 +1,32 @@
-//! COMPOSITE: Render-style Porter-Duff compositing (spice-common
-//! `canvas_draw_composite`, which hands everything to pixman).
+//! COMPOSITE: Render-style compositing (spice-common `canvas_draw_composite`,
+//! which hands everything to pixman with the operator number taken verbatim
+//! from the low byte of the flags, i.e. pixman's `pixman_op_t`).
 //!
-//! Supported: operators `CLEAR` … `ADD` (pixman ops 0–12), optional mask with
-//! or without component alpha, affine source/mask transforms, filters
-//! `FAST`/`NEAREST` (nearest) and `GOOD`/`BEST`/`BILINEAR` (bilinear), all four
-//! repeat modes, and the `*_OPAQUE` overrides. Unsupported (returns
-//! [`Error::Unsupported`]): `SATURATE`, the disjoint/conjoint operators, the
-//! PDF blend modes, and convolution filters.
+//! Supported operators: Porter-Duff `CLEAR` … `ADD` (0–12), `SATURATE` (13),
+//! the disjoint (0x10–0x1b) and conjoint (0x20–0x2b) families, the PDF
+//! separable blend modes `MULTIPLY` … `EXCLUSION` (0x30–0x3a) and the PDF
+//! non-separable `HSL_HUE` … `HSL_LUMINOSITY` (0x3b–0x3e); see
+//! `combine.rs` for the arithmetic and its rounding tolerance. Also supported:
+//! an optional mask with or without component alpha (pixman has no
+//! component-alpha HSL combiners and leaves the destination untouched, as
+//! here), affine source/mask transforms, filters `FAST`/`NEAREST` (nearest)
+//! and `GOOD`/`BEST`/`BILINEAR` (bilinear), all four repeat modes, and the
+//! `*_OPAQUE` overrides.
+//!
+//! [`Error::Unsupported`] is returned for operator numbers pixman does not
+//! define and for the `CONVOLUTION` (5) and `SEPARABLE_CONVOLUTION` (6)
+//! filters: SPICE carries no filter parameters on the wire (spice-common calls
+//! `pixman_image_set_filter(img, filter, NULL, 0)`), so there is no kernel to
+//! convolve with.
 
-use super::raster::mul_un8;
+mod combine;
+
 use super::region::for_each_span;
 use super::sample::{fetch, sample_fixed};
 use super::surface::{Surface, check_pixmap};
 use super::types::{Clip, CompositeFlags, Point, Rect, Transform};
 use crate::{Error, Pixmap, Result};
+use combine::{Operator, combine};
 
 /// Parameters of a COMPOSITE command.
 #[derive(Clone, Copy, Debug)]
@@ -33,23 +46,6 @@ pub struct Composite<'a> {
     pub src_origin: Point,
     /// Mask point aligned with the bounding box origin.
     pub mask_origin: Point,
-}
-
-/// pixman operator numbers handled here.
-mod op {
-    pub const CLEAR: u8 = 0;
-    pub const SRC: u8 = 1;
-    pub const DST: u8 = 2;
-    pub const OVER: u8 = 3;
-    pub const OVER_REVERSE: u8 = 4;
-    pub const IN: u8 = 5;
-    pub const IN_REVERSE: u8 = 6;
-    pub const OUT: u8 = 7;
-    pub const OUT_REVERSE: u8 = 8;
-    pub const ATOP: u8 = 9;
-    pub const ATOP_REVERSE: u8 = 10;
-    pub const XOR: u8 = 11;
-    pub const ADD: u8 = 12;
 }
 
 /// How one input image is read.
@@ -105,49 +101,6 @@ impl Fetcher<'_> {
     }
 }
 
-/// `(Fa, Fb)` for an operator given dest alpha `da` and source alpha `sa`.
-#[inline]
-fn factors(op: u8, da: u32, sa: u32) -> (u32, u32) {
-    match op {
-        op::CLEAR => (0, 0),
-        op::SRC => (255, 0),
-        op::DST => (0, 255),
-        op::OVER => (255, 255 - sa),
-        op::OVER_REVERSE => (255 - da, 255),
-        op::IN => (da, 0),
-        op::IN_REVERSE => (0, sa),
-        op::OUT => (255 - da, 0),
-        op::OUT_REVERSE => (0, 255 - sa),
-        op::ATOP => (da, 255 - sa),
-        op::ATOP_REVERSE => (255 - da, sa),
-        op::XOR => (255 - da, 255 - sa),
-        _ => (255, 255), // ADD
-    }
-}
-
-/// Combines one pixel: `result = min(1, s·m·Fa + d·Fb)` per channel, where
-/// the source alpha feeding `Fb` is per channel for component alpha.
-#[inline]
-fn combine(op: u8, s: u32, m: u32, d: u32, component_alpha: bool) -> u32 {
-    let sa = s >> 24;
-    let ma = m >> 24;
-    let da = d >> 24;
-    let mut out = 0;
-    for sh in [0, 8, 16, 24] {
-        let mc = if component_alpha {
-            (m >> sh) & 0xff
-        } else {
-            ma
-        };
-        let sc = mul_un8((s >> sh) & 0xff, mc);
-        let sac = mul_un8(sa, mc);
-        let (fa, fb) = factors(op, da, sac);
-        let v = mul_un8(sc, fa) + mul_un8((d >> sh) & 0xff, fb);
-        out |= v.min(255) << sh;
-    }
-    out
-}
-
 impl Surface {
     /// COMPOSITE: `dest = op(src IN mask, dest)` over the bounding box.
     pub fn composite(
@@ -157,10 +110,8 @@ impl Surface {
         c: &Composite<'_>,
     ) -> Result<Option<Rect>> {
         let flags = c.flags;
-        let op = flags.op();
-        if op > op::ADD {
-            return Err(Error::unsupported(format!("composite operator {op}")));
-        }
+        let op = Operator::from_pixman(flags.op())
+            .ok_or_else(|| Error::unsupported(format!("composite operator {}", flags.op())))?;
         check_pixmap(c.src, "source")?;
         let src = Fetcher {
             img: c.src,
@@ -189,7 +140,8 @@ impl Surface {
         let src_opaque = flags.contains(CompositeFlags::SOURCE_OPAQUE);
         let mask_opaque = flags.contains(CompositeFlags::MASK_OPAQUE);
         let dest_opaque = flags.contains(CompositeFlags::DEST_OPAQUE) || !self.format().has_alpha();
-        let ca = flags.contains(CompositeFlags::COMPONENT_ALPHA);
+        // pixman only uses the component-alpha combiners when there is a mask.
+        let ca = mask.is_some() && flags.contains(CompositeFlags::COMPONENT_ALPHA);
         let (bx, by) = (i64::from(bbox.left), i64::from(bbox.top));
         let pixmap = self.pixmap_mut_internal();
         for_each_span(&rects, None, |y, x0, x1| {
@@ -224,32 +176,4 @@ impl Surface {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn combine_ops() {
-        let s = 0x8040_2010; // half-transparent premultiplied
-        let d = 0xff00_00ff;
-        let m = 0xffff_ffff;
-        assert_eq!(combine(op::SRC, s, m, d, false), s);
-        assert_eq!(combine(op::DST, s, m, d, false), d);
-        assert_eq!(combine(op::CLEAR, s, m, d, false), 0);
-        assert_eq!(combine(op::OVER, s, m, d, false), 0xff40_208f);
-        assert_eq!(
-            combine(op::ADD, 0xff80_8080, m, 0xff80_8080, false),
-            0xffff_ffff
-        );
-        assert_eq!(combine(op::IN, s, m, 0x8000_0000, false), 0x4020_1008);
-        // Half mask halves an OVER source.
-        assert_eq!(
-            combine(op::SRC, 0xffff_ffff, 0x8000_0000, 0, false),
-            0x8080_8080
-        );
-        // Component alpha: per-channel mask.
-        assert_eq!(
-            combine(op::SRC, 0xffff_ffff, 0xff00_ff00, 0, true),
-            0xff00_ff00
-        );
-    }
-}
+mod tests;

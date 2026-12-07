@@ -715,11 +715,11 @@ fn composite_basic() {
     assert_eq!(s.pixel(0, 0), Some(0xff80_0000));
     // Unsupported operators are reported.
     assert!(
-        s.composite(&Rect::new(0, 0, 1, 1), &Clip::None, &comp(13, &src))
+        s.composite(&Rect::new(0, 0, 1, 1), &Clip::None, &comp(14, &src))
             .is_err()
     );
     assert!(
-        s.composite(&Rect::new(0, 0, 1, 1), &Clip::None, &comp(0x30, &src))
+        s.composite(&Rect::new(0, 0, 1, 1), &Clip::None, &comp(0x3f, &src))
             .is_err()
     );
 }
