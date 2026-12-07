@@ -1,8 +1,9 @@
 # spice-rs — repository guidelines
 
 A port of the Go SPICE client `../spice-go` (github.com/Shells-com/spice). It is
-a GUI-less library. The roadmap and architecture are in `PLAN.md`; keep its
-checkboxes current as work lands.
+a GUI-less library. The architecture, API decisions, Go → Rust map and
+testing strategy are in `docs/ARCHITECTURE.md`; keep it current as the code
+changes.
 
 ## Hard rules
 
@@ -31,7 +32,26 @@ checkboxes current as work lands.
 
 - Message layouts: `../spice-research/spice-common/spice.proto`, `../spice-research/spice-protocol/spice/*.h`
 - Codecs: `../spice-research/spice-common/common/` (quic.c, lz_*.c, …)
-- Behaviour/API shape: `../spice-go`. Known Go bugs are listed in `PLAN.md`. Do not port them.
+- Behaviour/API shape: `../spice-go`. Known Go bugs are listed in `README.md`
+  ("Differences from the Go library"). Do not port them.
+
+## Known limitations / follow-ups
+
+- **Upstream asks:**
+  - `compcol`: make the LZ4 `decode_block_append` (decode with a prefix
+    dictionary) public, so `codec/lz4.rs` can drop its literal-splice
+    workaround in `decode_linked_block`.
+  - `oxideav-mjpeg`: fall back to the Annex K default Huffman tables for
+    DHT-less MJPEG frames; `codec/jpeg.rs` injects them today.
+- VP8 / VP9 / H.264 / H.265 / Opus are passed through, not decoded, until
+  the oxideav crates on crates.io decode for real (they are scaffolds).
+- The GLZ dictionary (and pixmap cache) is per display channel: each display
+  channel announces its own ids in `DISPLAY_INIT` instead of sharing one
+  dictionary across channels.
+- Sub-channels are not reconnected after they are lost (only reported as
+  `Event::ChannelClosed`); losing the main channel closes the session.
+- Vector glyphs in `DRAW_TEXT` are unsupported (reported as
+  `Event::MessageError`); raster glyphs work.
 
 ## Commands
 
