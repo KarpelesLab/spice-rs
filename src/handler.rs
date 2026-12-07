@@ -37,7 +37,7 @@ use crate::agent::{ClipboardFormat, ClipboardSelection, FileXferError, MonConfig
 use crate::pixmap::Pixmap;
 use crate::wire::consts::{
     AudioDataMode, AudioFmt, ChannelType, KeyboardModifierFlags, MouseMode, NotifySeverity,
-    NotifyVisibility, SurfaceFmt, VideoCodecType,
+    NotifyVisibility, PortEvent, SurfaceFmt, VideoCodecType,
 };
 use crate::wire::types::{ChannelWait, Head, Rect};
 
@@ -387,6 +387,83 @@ pub trait AgentHandler: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
+// Port and WebDAV channels
+// ---------------------------------------------------------------------------
+
+/// Generic port channels (SpiceVMC ports: a named byte pipe to a guest
+/// character device, e.g. a QEMU `spiceport` chardev).
+///
+/// Port channels are only connected when a port handler is registered with
+/// [`Handlers::with_port`]; otherwise they are reported as
+/// [`Event::ChannelSkipped`] and left alone. `channel` is the port channel
+/// id. Write to a port with [`Port`](crate::client::Port) (from
+/// [`Client::port`](crate::client::Client::port)).
+pub trait PortHandler: Send + Sync {
+    /// `PORT_INIT`: the port's `name` and whether the guest side is open.
+    fn port_init(&self, channel: u8, name: &str, opened: bool) {
+        let _ = (channel, name, opened);
+    }
+
+    /// `PORT_EVENT` from the guest side ([`PortEvent::OPENED`],
+    /// [`PortEvent::CLOSED`], [`PortEvent::BREAK`] or unknown values).
+    fn port_event(&self, channel: u8, event: PortEvent) {
+        let _ = (channel, event);
+    }
+
+    /// Bytes from the guest (`DATA`, or `COMPRESSED_DATA` after
+    /// decompression). Message boundaries carry no meaning: the port is a
+    /// byte stream.
+    fn port_data(&self, channel: u8, data: &[u8]) {
+        let _ = (channel, data);
+    }
+
+    /// The port channel closed.
+    fn port_closed(&self, channel: u8) {
+        let _ = channel;
+    }
+}
+
+/// One multiplexed client connection of the WebDAV channel, receiving the
+/// bytes the guest sends on it. Returned by [`WebdavHandler::connect`].
+///
+/// Called on the WebDAV channel thread; return quickly (hand the bytes to
+/// the WebDAV server thread rather than serving the request inline).
+pub trait WebdavConnection: Send {
+    /// Request bytes from the guest. Message and frame boundaries carry no
+    /// meaning.
+    fn data(&mut self, data: &[u8]);
+
+    /// The guest closed this connection, the guest port closed, or the
+    /// channel went down. Not called after a local
+    /// [`WebdavStream::close`](crate::client::WebdavStream::close).
+    fn closed(&mut self) {}
+}
+
+/// Folder sharing over the WebDAV channel.
+///
+/// The guest's `spice-webdavd` accepts local HTTP connections and forwards
+/// each over the channel; the client side plays the WebDAV *server*. This
+/// crate only demultiplexes the connections: for each one it calls
+/// [`connect`](Self::connect) with a [`WebdavStream`](crate::client::WebdavStream)
+/// to write responses with, and feeds the request bytes to the returned
+/// [`WebdavConnection`]. Serving WebDAV is up to the embedder.
+///
+/// The WebDAV channel is only connected when this handler is registered
+/// with [`Handlers::with_webdav`].
+pub trait WebdavHandler: Send + Sync {
+    /// The guest opened a new connection. Return the sink for its bytes,
+    /// or `None` to refuse it (the guest is told it closed). `stream` may
+    /// be cloned and kept to answer from another thread.
+    fn connect(&self, stream: crate::client::WebdavStream) -> Option<Box<dyn WebdavConnection>>;
+
+    /// The guest side of the WebDAV port opened (`true`, `spice-webdavd`
+    /// is running) or closed (`false`; all connections are closed).
+    fn port_opened(&self, opened: bool) {
+        let _ = opened;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
 
@@ -402,7 +479,8 @@ pub enum Event {
         id: u8,
     },
     /// A channel listed by the server was not connected because this crate
-    /// has no implementation for it.
+    /// has no implementation for it, or because it is opt-in and the
+    /// matching handler is not registered (port and WebDAV channels).
     ChannelSkipped {
         /// Channel type.
         channel: ChannelType,
@@ -566,6 +644,8 @@ pub struct Handlers {
     file_transfer: Arc<dyn FileTransferHandler>,
     agent: Arc<dyn AgentHandler>,
     events: Arc<dyn EventHandler>,
+    port: Option<Arc<dyn PortHandler>>,
+    webdav: Option<Arc<dyn WebdavHandler>>,
 }
 
 impl Default for Handlers {
@@ -592,10 +672,13 @@ impl Handlers {
             file_transfer: n.clone(),
             agent: n.clone(),
             events: n,
+            port: None,
+            webdav: None,
         }
     }
 
-    /// Uses one object for every slot.
+    /// Uses one object for every always-on slot (the opt-in port and
+    /// WebDAV handlers stay unset).
     pub fn all<T>(h: Arc<T>) -> Self
     where
         T: DisplayHandler
@@ -615,6 +698,8 @@ impl Handlers {
             file_transfer: h.clone(),
             agent: h.clone(),
             events: h,
+            port: None,
+            webdav: None,
         }
     }
 
@@ -660,6 +745,20 @@ impl Handlers {
         self
     }
 
+    /// Sets the port handler (opt-in: port channels are connected only
+    /// when one is set).
+    pub fn with_port(mut self, h: Arc<dyn PortHandler>) -> Self {
+        self.port = Some(h);
+        self
+    }
+
+    /// Sets the WebDAV handler (opt-in: the WebDAV channel is connected
+    /// only when one is set).
+    pub fn with_webdav(mut self, h: Arc<dyn WebdavHandler>) -> Self {
+        self.webdav = Some(h);
+        self
+    }
+
     /// The display handler.
     pub fn display(&self) -> &dyn DisplayHandler {
         &*self.display
@@ -688,6 +787,16 @@ impl Handlers {
     /// The agent handler.
     pub fn agent(&self) -> &dyn AgentHandler {
         &*self.agent
+    }
+
+    /// The port handler, if set.
+    pub fn port(&self) -> Option<&dyn PortHandler> {
+        self.port.as_deref()
+    }
+
+    /// The WebDAV handler, if set.
+    pub fn webdav(&self) -> Option<&dyn WebdavHandler> {
+        self.webdav.as_deref()
     }
 
     /// Sends `event` to the event handler.

@@ -347,8 +347,8 @@ impl Session {
                 }
                 let ty = ChannelType(c.channel_type);
                 match self.specs.iter().find(|s| s.channel_type == ty) {
-                    Some(spec) => todo.push((spec, c.id)),
-                    None => skipped.push(Event::ChannelSkipped {
+                    Some(spec) if super::channel_wanted(self, ty) => todo.push((spec, c.id)),
+                    _ => skipped.push(Event::ChannelSkipped {
                         channel: ty,
                         id: c.id,
                     }),

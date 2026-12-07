@@ -19,6 +19,7 @@ pub(crate) mod inputs;
 mod jitter;
 pub(crate) mod main;
 pub(crate) mod playback;
+pub(crate) mod port;
 pub(crate) mod record;
 pub(crate) mod session;
 
@@ -30,6 +31,7 @@ pub use clock::MediaClock;
 pub use connector::{ChannelStream, Connector, TcpConnector};
 pub use inputs::Inputs;
 pub use jitter::JitterBuffer;
+pub use port::{Port, WebdavStream};
 
 use self::conn::{ChannelCtx, ChannelHandler};
 use self::main::{MainChannel, MainShared};
@@ -68,8 +70,36 @@ pub(crate) struct ChannelSpec {
 
 /// Registered sub-channel implementations. Channel modules add their spec
 /// here.
-pub(crate) static CHANNELS: &[ChannelSpec] =
-    &[playback::SPEC, record::SPEC, inputs::SPEC, cursor::SPEC];
+pub(crate) static CHANNELS: &[ChannelSpec] = &[
+    playback::SPEC,
+    record::SPEC,
+    inputs::SPEC,
+    cursor::SPEC,
+    port::SPEC,
+    port::WEBDAV_SPEC,
+];
+
+/// A channel type and the predicate deciding whether to connect it.
+pub(crate) type ChannelFilter = (ChannelType, fn(&Session) -> bool);
+
+/// Opt-in channel types: a listed channel of one of these types is
+/// connected only if its predicate holds (e.g. the embedder registered the
+/// matching handler); otherwise it is reported as
+/// [`Event::ChannelSkipped`]. Types not listed here are always connected
+/// when they have a [`ChannelSpec`].
+pub(crate) static CHANNEL_FILTERS: &[ChannelFilter] = &[
+    (ChannelType::PORT, port::port_wanted),
+    (ChannelType::WEBDAV, port::webdav_wanted),
+];
+
+/// Whether channels of type `ty` should be connected (see
+/// [`CHANNEL_FILTERS`]).
+pub(crate) fn channel_wanted(session: &Session, ty: ChannelType) -> bool {
+    CHANNEL_FILTERS
+        .iter()
+        .filter(|(t, _)| *t == ty)
+        .all(|(_, wanted)| wanted(session))
+}
 
 // ---------------------------------------------------------------------------
 // Configuration

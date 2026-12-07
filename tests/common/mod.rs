@@ -45,9 +45,11 @@ use spice::agent::{
 use spice::client::TcpConnector;
 use spice::handler::{
     AgentHandler, AudioHandler, ClipboardHandler, CursorHandler, CursorImage, DisplayHandler,
-    Event, EventHandler, FileTransferHandler, Handlers,
+    Event, EventHandler, FileTransferHandler, Handlers, PortHandler,
 };
-use spice::wire::consts::{BaseMsg, BaseMsgc, ChannelType, CommonCap, MainMsgc, MouseMode};
+use spice::wire::consts::{
+    BaseMsg, BaseMsgc, ChannelType, CommonCap, MainMsgc, MouseMode, PortEvent,
+};
 use spice::wire::header::Framing;
 use spice::wire::msg::OutMessage;
 use spice::wire::msg::main::{self as main_msg, Init};
@@ -640,6 +642,22 @@ pub enum Rec {
     CursorMove(i32, i32),
     /// Cursor channel reset.
     CursorReset,
+    /// `PortHandler::port_init` (channel, name, opened).
+    PortInit(u8, String, bool),
+    /// `PortHandler::port_event`.
+    PortEvent(u8, PortEvent),
+    /// `PortHandler::port_data`.
+    PortData(u8, Vec<u8>),
+    /// `PortHandler::port_closed`.
+    PortClosed(u8),
+    /// A WebDAV mux connection opened (client id).
+    WebdavConnect(u64),
+    /// WebDAV mux connection data (client id, bytes).
+    WebdavData(u64, Vec<u8>),
+    /// A WebDAV mux connection closed by the guest / channel.
+    WebdavClosed(u64),
+    /// `WebdavHandler::port_opened`.
+    WebdavPort(bool),
     /// Anything else (free-form, for channel-specific tests).
     Other(String),
 }
@@ -752,6 +770,21 @@ impl AgentHandler for Recorder {
     }
     fn agent_capabilities(&self, _caps: &AgentCaps) {
         self.push(Rec::AgentCaps);
+    }
+}
+
+impl PortHandler for Recorder {
+    fn port_init(&self, channel: u8, name: &str, opened: bool) {
+        self.push(Rec::PortInit(channel, name.into(), opened));
+    }
+    fn port_event(&self, channel: u8, event: PortEvent) {
+        self.push(Rec::PortEvent(channel, event));
+    }
+    fn port_data(&self, channel: u8, data: &[u8]) {
+        self.push(Rec::PortData(channel, data.to_vec()));
+    }
+    fn port_closed(&self, channel: u8) {
+        self.push(Rec::PortClosed(channel));
     }
 }
 
