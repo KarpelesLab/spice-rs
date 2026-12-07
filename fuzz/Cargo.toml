@@ -14,7 +14,12 @@ path = "src/lib.rs"
 
 [dependencies]
 libfuzzer-sys = "0.4"
-spice-rs = { path = ".." }
+spice-rs = { path = "..", default-features = false }
+
+# Mirrors the main crate's features, so the shared drivers see the same cfg.
+[features]
+default = ["opus"]
+opus = ["spice-rs/opus"]
 
 # Standalone workspace: never part of the main crate's build.
 [workspace]
@@ -127,3 +132,11 @@ path = "fuzz_targets/canvas_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "codec_opus"
+path = "fuzz_targets/codec_opus.rs"
+test = false
+doc = false
+bench = false
+required-features = ["opus"]

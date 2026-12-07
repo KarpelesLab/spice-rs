@@ -922,6 +922,30 @@ pub fn canvas_ops(data: &[u8]) {
     }
 }
 
+/// Opus playback: `config: u8` (output rate index mod 5 in the low bits,
+/// mono if bit 3 is set), then up to 64 `u16` length-prefixed packets. A
+/// packet that fails to decode is concealed, as the playback channel does.
+#[cfg(feature = "opus")]
+pub fn codec_opus(data: &[u8]) {
+    use spice::codec::opus::OpusDecoder;
+
+    let mut b = Bytes::new(data);
+    let config = b.u8();
+    let rate = [8_000, 12_000, 16_000, 24_000, 48_000][usize::from(config & 7) % 5];
+    let channels = if config & 8 != 0 { 1 } else { 2 };
+    let mut d = OpusDecoder::new(rate, channels).unwrap();
+    // 120 ms, the longest packet (or concealment).
+    let max = rate as usize / 1000 * 120 * channels as usize;
+    for _ in 0..64 {
+        if b.is_empty() {
+            break;
+        }
+        let pcm = d.decode(b.chunk()).unwrap_or_else(|_| d.conceal());
+        assert!(pcm.len() <= max, "{} samples", pcm.len());
+        assert_eq!(pcm.len() % channels as usize, 0);
+    }
+}
+
 /// A harness entry point.
 pub type Driver = fn(&[u8]);
 
@@ -942,4 +966,6 @@ pub const DRIVERS: &[(&str, Driver)] = &[
     ("agent_stream", agent_stream),
     ("cursor", cursor),
     ("canvas_ops", canvas_ops),
+    #[cfg(feature = "opus")]
+    ("codec_opus", codec_opus),
 ];

@@ -42,6 +42,7 @@ jobs:
           - agent_stream
           - cursor
           - canvas_ops
+          - codec_opus
     steps:
       - uses: actions/checkout@v7
 

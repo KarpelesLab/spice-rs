@@ -73,6 +73,14 @@ pub fn seeds(name: &str) -> Vec<Vec<u8>> {
         "agent_stream" => agent_stream(),
         "cursor" => cursor(),
         "canvas_ops" => canvas_ops(),
+        // Config byte (48 kHz stereo, or 16 kHz mono) + packets.
+        "codec_opus" => ["music_celt", "speech_hybrid", "speech_silk"]
+            .iter()
+            .flat_map(|n| {
+                let p = fixture(&format!("opus/{n}.pkts"));
+                [cat(&[&[4], &p]), cat(&[&[10], &p])]
+            })
+            .collect(),
         _ => panic!("no driver {name}"),
     }
 }

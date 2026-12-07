@@ -187,8 +187,9 @@ fn sweep(name: &str) {
 }
 
 macro_rules! sweeps {
-    ($($name:ident),* $(,)?) => {
+    ($($(#[$attr:meta])* $name:ident),* $(,)?) => {
         $(
+            $(#[$attr])*
             #[test]
             fn $name() {
                 sweep(stringify!($name));
@@ -221,6 +222,8 @@ sweeps!(
     agent_stream,
     cursor,
     canvas_ops,
+    #[cfg(feature = "opus")]
+    codec_opus,
 );
 
 /// The seeds themselves run cleanly, and most of them get past the outer
