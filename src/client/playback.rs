@@ -1,12 +1,21 @@
 //! Playback channel (Go `ch-playback.go`): audio from the guest, handed to
 //! the [`AudioHandler`](crate::handler::AudioHandler).
 //!
-//! Nothing is played here. Raw PCM is given as interleaved `i16`; Opus
-//! packets are passed through undecoded, and only if the embedder opted in
-//! with [`AudioHandler::opus_playback`](crate::handler::AudioHandler::opus_playback)
-//! (otherwise the Opus capability is not offered and the server sends PCM).
-//! Use [`JitterBuffer`](super::JitterBuffer) to schedule fragments by
-//! multimedia time.
+//! Nothing is played here. The handler gets interleaved `i16` PCM:
+//!
+//! - Raw PCM streams are converted from the wire bytes.
+//! - Opus streams (with the `opus` cargo feature, on by default) are
+//!   decoded here, in the channel's reader thread, at the stream's rate
+//!   and channel count. A packet that fails to decode is replaced by
+//!   concealment audio of the same length and reported as
+//!   [`Event::MessageError`](crate::handler::Event::MessageError).
+//! - If [`AudioHandler::opus_playback`](crate::handler::AudioHandler::opus_playback)
+//!   returns `true`, Opus packets are passed through undecoded as
+//!   [`AudioData::Opus`] instead.
+//!
+//! The Opus capability is offered if either applies; otherwise the server
+//! sends raw PCM. Use [`JitterBuffer`](super::JitterBuffer) to schedule
+//! fragments by multimedia time.
 
 use std::sync::atomic::Ordering;
 
@@ -24,9 +33,15 @@ pub(crate) const SPEC: ChannelSpec = ChannelSpec {
     create,
 };
 
+#[cfg(feature = "opus")]
+type Decoder = crate::codec::opus::OpusDecoder;
+/// Stand-in so the channel state has the same shape without the feature.
+#[cfg(not(feature = "opus"))]
+type Decoder = ();
+
 fn caps(session: &Session) -> Caps {
     let mut c = Caps::from_bits([PlaybackCap::VOLUME, PlaybackCap::LATENCY]);
-    if session.handlers.audio().opus_playback() {
+    if cfg!(feature = "opus") || session.handlers.audio().opus_playback() {
         c.set(PlaybackCap::OPUS);
     }
     c
@@ -36,8 +51,10 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
     Ok(Created {
         handler: Box::new(Playback {
             opus: ctx.sender.has_cap(PlaybackCap::OPUS),
+            passthrough: ctx.session.handlers.audio().opus_playback(),
             mode: AudioDataMode::RAW,
-            started: false,
+            started: None,
+            decoder: None,
             pcm: Vec::new(),
         }),
         state: None,
@@ -45,12 +62,16 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
 }
 
 struct Playback {
-    /// Opus was negotiated (so the handler can take Opus packets).
+    /// Opus was negotiated: either we decode it or the handler takes it.
     opus: bool,
+    /// The handler takes Opus packets undecoded.
+    passthrough: bool,
     /// Mode from the last `MODE` (RAW until told otherwise).
     mode: AudioDataMode,
-    /// Between a valid `START` and `STOP`.
-    started: bool,
+    /// `(channels, frequency)` between a valid `START` and `STOP`.
+    started: Option<(u32, u32)>,
+    /// Opus decoder of the current stream, created on its first packet.
+    decoder: Option<Decoder>,
     /// Reused PCM conversion buffer.
     pcm: Vec<i16>,
 }
@@ -60,8 +81,48 @@ impl Playback {
         mode == AudioDataMode::RAW || (mode == AudioDataMode::OPUS && self.opus)
     }
 
+    /// Whether Opus packets are decoded here (rather than passed through).
+    fn decodes(&self, mode: AudioDataMode) -> bool {
+        mode == AudioDataMode::OPUS && !self.passthrough
+    }
+
+    /// Decodes one Opus packet into `self.pcm`. On a bad packet, `pcm`
+    /// holds concealment audio and the error is returned as well.
+    #[cfg(feature = "opus")]
+    fn decode(&mut self, packet: &[u8]) -> Option<Error> {
+        let decoder = match &mut self.decoder {
+            Some(d) => d,
+            None => {
+                let (channels, frequency) = self.started?;
+                match Decoder::new(frequency, channels) {
+                    Ok(d) => self.decoder.insert(d),
+                    Err(e) => return Some(e),
+                }
+            }
+        };
+        match decoder.decode(packet) {
+            Ok(pcm) => {
+                self.pcm = pcm;
+                None
+            }
+            Err(e) => {
+                self.pcm = decoder.conceal();
+                Some(e)
+            }
+        }
+    }
+
+    #[cfg(not(feature = "opus"))]
+    fn decode(&mut self, _packet: &[u8]) -> Option<Error> {
+        // Unreachable: without the feature, OPUS is negotiated only for
+        // a pass-through handler.
+        self.pcm.clear();
+        None
+    }
+
     fn stop(&mut self, ctx: &ChannelCtx) {
-        if std::mem::take(&mut self.started) {
+        self.decoder = None;
+        if self.started.take().is_some() {
             ctx.session.playback_active.store(false, Ordering::Relaxed);
             ctx.session.handlers.audio().playback_stop();
         }
@@ -77,23 +138,36 @@ impl ChannelHandler for Playback {
         let audio = ctx.session.handlers.audio();
         match msg {
             PlaybackServerMsg::Data { time, data } => {
-                // Dropped: muted locally, not started, or a mode we cannot
-                // deliver (already reported when MODE/START came in).
-                if !self.started
-                    || ctx.session.playback_mute.load(Ordering::Relaxed)
-                    || !self.mode_supported(self.mode)
-                {
+                // Dropped: not started, or a mode we cannot deliver
+                // (already reported when MODE/START came in).
+                if self.started.is_none() || !self.mode_supported(self.mode) {
                     return Ok(());
                 }
-                if self.mode == AudioDataMode::OPUS {
-                    audio.playback_data(AudioData::Opus(data), time);
-                } else {
-                    self.pcm.clear();
-                    self.pcm.extend(pcm_samples(data));
-                    audio.playback_data(AudioData::Pcm(&self.pcm), time);
+                let muted = ctx.session.playback_mute.load(Ordering::Relaxed);
+                if self.decodes(self.mode) {
+                    // Decoded even while muted, so the decoder state stays
+                    // in step with the stream.
+                    let err = self.decode(data);
+                    if !muted && !self.pcm.is_empty() {
+                        audio.playback_data(AudioData::Pcm(&self.pcm), time);
+                    }
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                } else if !muted {
+                    if self.mode == AudioDataMode::OPUS {
+                        audio.playback_data(AudioData::Opus(data), time);
+                    } else {
+                        self.pcm.clear();
+                        self.pcm.extend(pcm_samples(data));
+                        audio.playback_data(AudioData::Pcm(&self.pcm), time);
+                    }
                 }
             }
             PlaybackServerMsg::Mode { mode, .. } => {
+                if mode != self.mode {
+                    self.decoder = None;
+                }
                 self.mode = mode;
                 if !self.mode_supported(mode) {
                     return Err(Error::unsupported(format!(
@@ -116,13 +190,23 @@ impl ChannelHandler for Playback {
                         self.mode
                     )));
                 }
+                #[cfg(feature = "opus")]
+                if self.decodes(self.mode) {
+                    // Checked now so an undecodable stream is not started.
+                    self.decoder = Some(Decoder::new(s.frequency, s.channels)?);
+                }
                 let params = AudioParams {
                     channels: s.channels,
                     format: s.format,
                     frequency: s.frequency,
-                    mode: self.mode,
+                    // What the handler receives.
+                    mode: if self.decodes(self.mode) {
+                        AudioDataMode::RAW
+                    } else {
+                        self.mode
+                    },
                 };
-                self.started = true;
+                self.started = Some((s.channels, s.frequency));
                 ctx.session.playback_active.store(true, Ordering::Relaxed);
                 audio.playback_start(&params, s.time);
             }

@@ -40,6 +40,14 @@ enum A {
 enum Kind {
     Pcm,
     Opus,
+    /// A 48 kHz stereo 1 kHz tone, in uneven fragments.
+    Tone,
+}
+
+/// Sample `i` (per channel) of the [`Kind::Tone`] signal.
+fn tone(i: usize) -> i16 {
+    let t = i as f64 / 48_000.0;
+    ((t * 2.0 * std::f64::consts::PI * 1000.0).sin() * 8000.0) as i16
 }
 
 #[derive(Default)]
@@ -96,6 +104,12 @@ impl AudioSource for Source {
         Some(match self.kind {
             Kind::Pcm => RecordData::Pcm(vec![n, -n]),
             Kind::Opus => RecordData::Opus(vec![0xfc, n as u8]),
+            Kind::Tone => {
+                // 200 or 280 frames: 480 every two calls, never aligned.
+                let start = (self.n as usize - 1) / 2 * 480 + (self.n as usize - 1) % 2 * 200;
+                let len = if self.n % 2 == 1 { 200 } else { 280 };
+                RecordData::Pcm((start..start + len).flat_map(|i| [tone(i); 2]).collect())
+            }
         })
     }
 }
@@ -246,7 +260,11 @@ fn playback_raw_flow() {
     let (client, _main, mut pb) = connect(&srv, &rec, &audio, ChannelType::PLAYBACK);
     assert!(pb.client_has_cap(PlaybackCap::VOLUME.0));
     assert!(pb.client_has_cap(PlaybackCap::LATENCY.0));
-    assert!(!pb.client_has_cap(PlaybackCap::OPUS.0));
+    // Offered when the client decodes Opus itself.
+    assert_eq!(
+        pb.client_has_cap(PlaybackCap::OPUS.0),
+        cfg!(feature = "opus")
+    );
 
     // DATA before START is dropped.
     send(&mut pb, pb_data(1, &[1, 0]));
@@ -332,10 +350,12 @@ fn playback_opus_passthrough_when_opted_in() {
     audio.wait_for(|a| *a == A::PlayStop);
 }
 
+#[cfg(not(feature = "opus"))]
 #[test]
 fn playback_opus_refused_without_opt_in() {
-    // The server supports Opus but the handler does not: the cap is not
-    // offered, and a server that sends Opus anyway gets its data dropped.
+    // The server supports Opus but neither the client (no `opus` feature)
+    // nor the handler decodes it: the cap is not offered, and a server
+    // that sends Opus anyway gets its data dropped.
     let srv = MockServer::new().with_channel_caps(
         ChannelType::PLAYBACK,
         caps(&[PlaybackCap::VOLUME.0, PlaybackCap::OPUS.0]),
@@ -351,6 +371,103 @@ fn playback_opus_refused_without_opt_in() {
     pb.send_raw(PlaybackMsg::MUTE.0, &[1]);
     audio.wait_for(|a| *a == A::PlayMute(true));
     assert_eq!(audio.all(), vec![A::PlayMute(true)]);
+    client.close();
+}
+
+/// Packets and libopus' decode of `testdata/opus/NAME` (see `gen.py`).
+#[cfg(feature = "opus")]
+fn opus_vector(name: &str) -> (Vec<Vec<u8>>, Vec<i16>) {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/opus/");
+    let data = std::fs::read(format!("{dir}{name}.pkts")).unwrap();
+    let mut rest = &data[..];
+    let mut packets = Vec::new();
+    while let [a, b, tail @ ..] = rest {
+        let (p, tail) = tail.split_at(usize::from(u16::from_le_bytes([*a, *b])));
+        packets.push(p.to_vec());
+        rest = tail;
+    }
+    let pcm = std::fs::read(format!("{dir}{name}.pcm")).unwrap();
+    let pcm = pcm
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    (packets, pcm)
+}
+
+#[cfg(feature = "opus")]
+#[test]
+fn playback_opus_decoded_by_default() {
+    let srv = MockServer::new().with_channel_caps(
+        ChannelType::PLAYBACK,
+        caps(&[PlaybackCap::VOLUME.0, PlaybackCap::OPUS.0]),
+    );
+    let rec = Recorder::new();
+    let audio = Arc::new(Audio::default());
+    let (client, _main, mut pb) = connect(&srv, &rec, &audio, ChannelType::PLAYBACK);
+    assert!(pb.client_has_cap(PlaybackCap::OPUS.0));
+    let (packets, want) = opus_vector("music_celt");
+
+    // A rate Opus cannot output is refused at START.
+    send(&mut pb, pb_mode(1, AudioDataMode::OPUS));
+    send(&mut pb, pb_start(2, 44100, 5));
+    rec.wait_event(|e| matches!(e, Event::MessageError { msg_type: 103, .. }));
+    send(&mut pb, pb_data(6, &packets[0]));
+
+    // The handler gets PCM, matching libopus' decode.
+    send(&mut pb, pb_start(2, 48000, 10));
+    for (i, p) in packets.iter().enumerate() {
+        send(&mut pb, pb_data(100 + 10 * i as u32, p));
+    }
+    audio.wait_for(|a| matches!(a, A::Pcm(_, t) if *t == 100 + 10 * (packets.len() as u32 - 1)));
+    let log = audio.all();
+    assert_eq!(
+        log[0],
+        A::PlayStart(
+            AudioParams {
+                channels: 2,
+                format: AudioFmt::S16,
+                frequency: 48000,
+                mode: AudioDataMode::RAW
+            },
+            10
+        )
+    );
+    let mut got = Vec::new();
+    for (i, a) in log[1..].iter().enumerate() {
+        let A::Pcm(s, t) = a else { panic!("{a:?}") };
+        assert_eq!(*t, 100 + 10 * i as u32);
+        assert_eq!(s.len(), 960);
+        got.extend_from_slice(s);
+    }
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 2));
+
+    // A bad packet is reported and replaced by 10 ms of concealment;
+    // the next one decodes normally.
+    send(&mut pb, pb_data(1000, &[0x1b, 0x30]));
+    send(&mut pb, pb_data(1010, &packets[0]));
+    audio.wait_for(|a| matches!(a, A::Pcm(_, 1010)));
+    assert!(rec.events().iter().any(
+        |e| matches!(e, Event::MessageError { msg_type: 101, error, .. } if error.contains("120 ms"))
+    ));
+    let pcm_at = |t: u32| {
+        audio.all().into_iter().find_map(|a| match a {
+            A::Pcm(s, x) if x == t => Some(s.len()),
+            _ => None,
+        })
+    };
+    assert_eq!(pcm_at(1000), Some(960));
+    assert_eq!(pcm_at(1010), Some(960));
+
+    // Muted: still decoded (state kept), but not delivered.
+    client.set_playback_mute(true);
+    send(&mut pb, pb_data(1020, &packets[1]));
+    pb.send_raw(PlaybackMsg::MUTE.0, &[1]);
+    audio.wait_for(|a| *a == A::PlayMute(true));
+    client.set_playback_mute(false);
+    pb.send_raw(PlaybackMsg::STOP.0, &[]);
+    audio.wait_for(|a| *a == A::PlayStop);
+    assert_eq!(pcm_at(1020), None);
     client.close();
 }
 
@@ -458,7 +575,7 @@ fn record_raw_flow_and_stop() {
     });
     let (client, _main, mut rc) = connect(&srv, &rec, &audio, ChannelType::RECORD);
     assert!(rc.client_has_cap(RecordCap::VOLUME.0));
-    assert!(!rc.client_has_cap(RecordCap::OPUS.0));
+    assert_eq!(rc.client_has_cap(RecordCap::OPUS.0), cfg!(feature = "opus"));
     let mm0 = client.mm_time();
 
     rec_start(&mut rc, 1, 44100);
@@ -502,9 +619,11 @@ fn record_raw_flow_and_stop() {
     wait_until("source drop", || audio.dropped.load(Ordering::SeqCst));
     rc.expect_silence(Duration::from_millis(100), &[]);
 
-    // A new START restarts capture with a fresh MODE / START_MARK.
-    rec_start(&mut rc, 2, 48000);
-    rc.expect(RecordMsgc::MODE);
+    // A new START restarts capture with a fresh MODE / START_MARK (raw
+    // again: the client only encodes 48 kHz).
+    rec_start(&mut rc, 2, 32000);
+    let mode = rc.expect(RecordMsgc::MODE);
+    assert_eq!(&mode[4..], &AudioDataMode::RAW.0.to_le_bytes());
     rc.expect(RecordMsgc::START_MARK);
     recv_data(&mut rc, 1);
     client.close();
@@ -535,6 +654,53 @@ fn record_opus_when_opted_in() {
     client.close();
 }
 
+#[cfg(feature = "opus")]
+#[test]
+fn record_pcm_encoded_to_opus() {
+    use spice::codec::opus::OpusDecoder;
+
+    let srv = MockServer::new().with_channel_caps(
+        ChannelType::RECORD,
+        caps(&[RecordCap::VOLUME.0, RecordCap::OPUS.0]),
+    );
+    let rec = Recorder::new();
+    let audio = Arc::new(Audio {
+        source: Some(Kind::Tone),
+        ..Audio::default()
+    });
+    let (client, _main, mut rc) = connect(&srv, &rec, &audio, ChannelType::RECORD);
+    assert!(rc.client_has_cap(RecordCap::OPUS.0));
+    rec_start(&mut rc, 2, 48000);
+    // Opus on the wire, PCM from the source.
+    let mode = rc.expect(RecordMsgc::MODE);
+    assert_eq!(&mode[4..], &AudioDataMode::OPUS.0.to_le_bytes());
+    rc.expect(RecordMsgc::START_MARK);
+    assert_eq!(
+        audio.wait_for(|a| matches!(a, A::RecStart(_))),
+        A::RecStart(AudioParams {
+            channels: 2,
+            format: AudioFmt::S16,
+            frequency: 48000,
+            mode: AudioDataMode::RAW
+        })
+    );
+    // One 10 ms packet per 480 frames, decodable back to the tone.
+    let mut dec = OpusDecoder::new(48000, 2).unwrap();
+    let mut got = Vec::new();
+    for (_, p) in recv_data(&mut rc, 20) {
+        assert!(!p.is_empty() && p.len() <= 480, "{}", p.len());
+        assert_eq!(p[0] >> 3 & 3, 2, "10 ms CELT frame: TOC {:#04x}", p[0]);
+        let pcm = dec.decode(&p).unwrap();
+        assert_eq!(pcm.len(), 960);
+        got.extend(pcm);
+    }
+    client.close();
+    let energy = |s: &mut dyn Iterator<Item = i16>| s.map(|v| f64::from(v).powi(2)).sum::<f64>();
+    let ratio = energy(&mut got[1920..].iter().copied())
+        / energy(&mut (960..got.len() / 2).flat_map(|i| [tone(i); 2]));
+    assert!((0.8..1.25).contains(&ratio), "{ratio}");
+}
+
 #[test]
 fn record_mode_mismatch_is_reported() {
     // The handler offers Opus but the server does not support it: the
@@ -563,7 +729,7 @@ fn record_without_source_sends_nothing() {
     let rec = Recorder::new();
     let audio = Arc::new(Audio::default());
     let (client, _main, mut rc) = connect(&srv, &rec, &audio, ChannelType::RECORD);
-    assert!(!rc.client_has_cap(RecordCap::OPUS.0));
+    assert_eq!(rc.client_has_cap(RecordCap::OPUS.0), cfg!(feature = "opus"));
     rec_start(&mut rc, 1, 8000);
     audio.wait_for(|a| matches!(a, A::RecStart(_)));
     rc.expect_silence(Duration::from_millis(50), &[]);

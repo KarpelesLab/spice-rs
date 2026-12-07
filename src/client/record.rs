@@ -4,12 +4,22 @@
 //! On `START` the format is checked first, then
 //! [`AudioHandler::record_start`](crate::handler::AudioHandler::record_start)
 //! is asked for a source. Only if it returns one does the client send
-//! `MODE` (raw PCM, or Opus when negotiated: the Opus capability is offered
-//! only if [`AudioHandler::opus_record`](crate::handler::AudioHandler::opus_record)
-//! says the source produces it) and `START_MARK`, then a pump thread pulls
-//! fragments with [`AudioSource::next`] and sends each as `DATA` stamped
-//! with the current multimedia time, until `STOP`, a new `START`, the end
-//! of the source, or the channel closing.
+//! `MODE` and `START_MARK`, then a pump thread pulls fragments with
+//! [`AudioSource::next`] and sends them as `DATA` stamped with the current
+//! multimedia time, until `STOP`, a new `START`, the end of the source, or
+//! the channel closing.
+//!
+//! The mode is picked per capture, if the server supports Opus:
+//!
+//! - If [`AudioHandler::opus_record`](crate::handler::AudioHandler::opus_record)
+//!   says the source produces Opus, its packets are sent as they are.
+//! - Otherwise, with the `opus` cargo feature (on by default) and a 48 kHz
+//!   mono or stereo stream, the source's PCM is encoded here, in the pump
+//!   thread, into one Opus packet per 10 ms (spice-server's frame size),
+//!   at libopus' default bitrate.
+//! - Otherwise the PCM is sent raw.
+//!
+//! The Opus capability is offered when one of the first two can apply.
 //!
 //! The pump is a blocking pull: [`AudioSource::next`] should return each
 //! fragment as it is captured (typically every 10–20 ms). The pump only
@@ -26,7 +36,6 @@ use super::conn::{ChannelCtx, ChannelHandler};
 use super::session::Session;
 use crate::handler::{AudioParams, AudioSource, Event, RecordData};
 use crate::wire::consts::{AudioDataMode, AudioFmt, Caps, ChannelType, RecordCap, RecordMsgc};
-use crate::wire::msg::OutMessage;
 use crate::wire::msg::record::{self as msg, RecordServerMsg};
 use crate::{Error, Result};
 
@@ -36,23 +45,25 @@ pub(crate) const SPEC: ChannelSpec = ChannelSpec {
     create,
 };
 
+#[cfg(feature = "opus")]
+type Encoder = crate::codec::opus::OpusEncoder;
+/// Stand-in (never built) so the pump has the same shape without the
+/// feature.
+#[cfg(not(feature = "opus"))]
+type Encoder = std::convert::Infallible;
+
 fn caps(session: &Session) -> Caps {
     let mut c = Caps::from_bits([RecordCap::VOLUME]);
-    if session.handlers.audio().opus_record() {
+    if cfg!(feature = "opus") || session.handlers.audio().opus_record() {
         c.set(RecordCap::OPUS);
     }
     c
 }
 
 fn create(ctx: &ChannelCtx) -> Result<Created> {
-    let mode = if ctx.sender.has_cap(RecordCap::OPUS) {
-        AudioDataMode::OPUS
-    } else {
-        AudioDataMode::RAW
-    };
     Ok(Created {
         handler: Box::new(Record {
-            mode,
+            server_opus: ctx.sender.has_cap(RecordCap::OPUS),
             generation: Arc::new(Mutex::new(0)),
             running: false,
         }),
@@ -60,9 +71,24 @@ fn create(ctx: &ChannelCtx) -> Result<Created> {
     })
 }
 
+/// An encoder for a capture of `channels` at `frequency`, if the client
+/// encodes such a stream itself.
+#[cfg(feature = "opus")]
+fn encoder(channels: u32, frequency: u32) -> Option<Encoder> {
+    if frequency != crate::codec::opus::ENCODE_RATE {
+        return None;
+    }
+    Encoder::new(channels).ok()
+}
+
+#[cfg(not(feature = "opus"))]
+fn encoder(_channels: u32, _frequency: u32) -> Option<Encoder> {
+    None
+}
+
 struct Record {
-    /// Mode sent in `MODE` and expected from the source.
-    mode: AudioDataMode,
+    /// Opus was negotiated.
+    server_opus: bool,
     /// Current capture generation. A pump sends only while it still holds
     /// the generation it was started with, checked under this lock, so
     /// bumping it (STOP, START, close) stops every older pump before its
@@ -96,13 +122,31 @@ impl Record {
                 start.format, start.channels, start.frequency
             )));
         }
+        let audio = ctx.session.handlers.audio();
+        // Opus straight from the source, or PCM the pump may encode.
+        let passthrough = self.server_opus && audio.opus_record();
+        let encoder = if self.server_opus && !passthrough {
+            encoder(start.channels, start.frequency)
+        } else {
+            None
+        };
+        let source_mode = if passthrough {
+            AudioDataMode::OPUS
+        } else {
+            AudioDataMode::RAW
+        };
+        let wire_mode = if passthrough || encoder.is_some() {
+            AudioDataMode::OPUS
+        } else {
+            AudioDataMode::RAW
+        };
         let params = AudioParams {
             channels: start.channels,
             format: start.format,
             frequency: start.frequency,
-            mode: self.mode,
+            mode: source_mode,
         };
-        let Some(source) = ctx.session.handlers.audio().record_start(&params) else {
+        let Some(source) = audio.record_start(&params) else {
             return Ok(());
         };
         self.running = true;
@@ -110,13 +154,14 @@ impl Record {
         // send, so MODE and START_MARK come first.
         let generation = *lock(&self.generation);
         let mm = ctx.session.clock.mm_time();
-        ctx.sender.send(&msg::mode(mm, self.mode, &[]))?;
+        ctx.sender.send(&msg::mode(mm, wire_mode, &[]))?;
         ctx.sender.send(&msg::start_mark(mm))?;
         let pump = Pump {
             ctx: ctx.clone(),
             generation: self.generation.clone(),
             mine: generation,
-            mode: self.mode,
+            mode: source_mode,
+            encoder,
             source,
         };
         let name = format!("spice-record-{}", ctx.id());
@@ -154,8 +199,20 @@ struct Pump {
     ctx: ChannelCtx,
     generation: Arc<Mutex<u64>>,
     mine: u64,
+    /// Mode expected from the source.
     mode: AudioDataMode,
+    /// Encodes the source's PCM to Opus, if the stream is Opus but the
+    /// source produces PCM.
+    #[cfg_attr(not(feature = "opus"), allow(dead_code))]
+    encoder: Option<Encoder>,
     source: Box<dyn AudioSource>,
+}
+
+/// What a fragment becomes on the wire.
+enum Payload {
+    Pcm(Vec<i16>),
+    /// Zero or more Opus packets.
+    Opus(Vec<Vec<u8>>),
 }
 
 impl Pump {
@@ -165,15 +222,35 @@ impl Pump {
             && *lock(&self.generation) == self.mine
     }
 
-    /// The bytes to send for `frag`, or `Err(empty)` if it cannot be sent
-    /// in this mode.
-    fn encode(&self, mm: u32, frag: &RecordData) -> std::result::Result<OutMessage, bool> {
+    /// What to send for `frag`: `Err(None)` for an empty fragment,
+    /// `Err(Some(error))` if it cannot be sent.
+    fn convert(&mut self, frag: RecordData) -> std::result::Result<Payload, Option<String>> {
         match (frag, self.mode) {
-            (RecordData::Pcm(s), AudioDataMode::RAW) if !s.is_empty() => Ok(msg::data_pcm(mm, s)),
-            (RecordData::Opus(p), AudioDataMode::OPUS) if !p.is_empty() => Ok(msg::data(mm, p)),
-            (RecordData::Pcm(s), _) => Err(s.is_empty()),
-            (RecordData::Opus(p), _) => Err(p.is_empty()),
+            (RecordData::Pcm(s), _) if s.is_empty() => Err(None),
+            (RecordData::Opus(p), _) if p.is_empty() => Err(None),
+            (RecordData::Pcm(s), AudioDataMode::RAW) => self.encode(s),
+            (RecordData::Opus(p), AudioDataMode::OPUS) => Ok(Payload::Opus(vec![p])),
+            _ => Err(Some(format!(
+                "audio source data does not match record mode {:?}; dropped",
+                self.mode
+            ))),
         }
+    }
+
+    #[cfg(feature = "opus")]
+    fn encode(&mut self, pcm: Vec<i16>) -> std::result::Result<Payload, Option<String>> {
+        match &mut self.encoder {
+            None => Ok(Payload::Pcm(pcm)),
+            Some(e) => e
+                .push(&pcm)
+                .map(Payload::Opus)
+                .map_err(|e| Some(format!("record audio dropped: {e}"))),
+        }
+    }
+
+    #[cfg(not(feature = "opus"))]
+    fn encode(&mut self, pcm: Vec<i16>) -> std::result::Result<Payload, Option<String>> {
+        Ok(Payload::Pcm(pcm))
     }
 
     fn run(mut self) {
@@ -182,31 +259,36 @@ impl Pump {
             let Some(frag) = self.source.next() else {
                 return;
             };
+            let payload = match self.convert(frag) {
+                Ok(p) => p,
+                Err(None) => continue,
+                Err(Some(error)) => {
+                    if !std::mem::replace(&mut reported, true) {
+                        self.ctx.event(Event::MessageError {
+                            channel: self.ctx.channel_type(),
+                            id: self.ctx.id(),
+                            msg_type: RecordMsgc::DATA.0,
+                            error,
+                        });
+                    }
+                    continue;
+                }
+            };
             // Under the lock: a STOP processed meanwhile wins.
             let g = lock(&self.generation);
             if *g != self.mine {
                 return;
             }
-            match self.encode(self.ctx.session.clock.mm_time(), &frag) {
-                Ok(out) => {
-                    if self.ctx.sender.send(&out).is_err() {
-                        return;
-                    }
-                }
-                Err(empty) => {
-                    drop(g);
-                    if !empty && !std::mem::replace(&mut reported, true) {
-                        self.ctx.event(Event::MessageError {
-                            channel: self.ctx.channel_type(),
-                            id: self.ctx.id(),
-                            msg_type: RecordMsgc::DATA.0,
-                            error: format!(
-                                "audio source data does not match record mode {:?}; dropped",
-                                self.mode
-                            ),
-                        });
-                    }
-                }
+            let mm = self.ctx.session.clock.mm_time();
+            let sent = match &payload {
+                Payload::Pcm(s) => self.ctx.sender.send(&msg::data_pcm(mm, s)).is_ok(),
+                Payload::Opus(packets) => packets
+                    .iter()
+                    .all(|p| self.ctx.sender.send(&msg::data(mm, p)).is_ok()),
+            };
+            drop(g);
+            if !sent {
+                return;
             }
         }
     }

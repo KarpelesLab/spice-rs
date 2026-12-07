@@ -210,7 +210,10 @@ pub struct AudioParams {
     pub format: AudioFmt,
     /// Sample rate in Hz.
     pub frequency: u32,
-    /// Data mode: raw PCM or Opus.
+    /// Form of the audio exchanged with the handler: [`AudioDataMode::RAW`]
+    /// for PCM ([`AudioData::Pcm`] / [`RecordData::Pcm`]),
+    /// [`AudioDataMode::OPUS`] for undecoded Opus packets. Opus that the
+    /// client decodes or encodes itself (the `opus` feature) is `RAW` here.
     pub mode: AudioDataMode,
 }
 
@@ -218,10 +221,11 @@ pub struct AudioParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AudioData<'a> {
-    /// Interleaved signed 16-bit PCM.
+    /// Interleaved signed 16-bit PCM, either raw from the server or
+    /// decoded from Opus by the client.
     Pcm(&'a [i16]),
-    /// One Opus packet (only if [`AudioHandler::opus_playback`] returned
-    /// `true`).
+    /// One undecoded Opus packet (only if [`AudioHandler::opus_playback`]
+    /// returned `true`).
     Opus(&'a [u8]),
 }
 
@@ -229,9 +233,10 @@ pub enum AudioData<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RecordData {
-    /// Interleaved signed 16-bit PCM in the negotiated format.
+    /// Interleaved signed 16-bit PCM in the stream's format (any number
+    /// of samples per fragment).
     Pcm(Vec<i16>),
-    /// One Opus packet (only when the stream mode is Opus).
+    /// One Opus packet (only when [`AudioParams::mode`] is Opus).
     Opus(Vec<u8>),
 }
 
@@ -239,7 +244,8 @@ pub enum RecordData {
 /// [`AudioHandler::record_start`].
 ///
 /// The record channel calls [`next`](Self::next) from a dedicated thread
-/// and sends each fragment with the current multimedia time. Fragments
+/// and sends each fragment with the current multimedia time (PCM that the
+/// client encodes to Opus goes out in 10 ms packets as they fill). Fragments
 /// must match [`AudioParams::mode`]: [`RecordData::Pcm`] in raw mode,
 /// [`RecordData::Opus`] in Opus mode (others are dropped and reported once
 /// as [`Event::MessageError`]).
@@ -256,13 +262,27 @@ pub trait AudioSource: Send {
 
 /// Audio playback and capture.
 pub trait AudioHandler: Send + Sync {
-    /// Return `true` if the embedder can decode Opus. Only then is the
-    /// Opus capability advertised; otherwise the server sends raw PCM.
+    /// Return `true` to receive Opus playback undecoded, as
+    /// [`AudioData::Opus`] packets, and decode it yourself.
+    ///
+    /// By default (`false`), playback always arrives as
+    /// [`AudioData::Pcm`]: with the `opus` cargo feature (on by default)
+    /// the client accepts Opus from the server and decodes it; without
+    /// it, Opus is not offered and the server sends raw PCM. Read once,
+    /// when the playback channel connects.
     fn opus_playback(&self) -> bool {
         false
     }
 
-    /// Return `true` if the embedder's [`AudioSource`] can produce Opus.
+    /// Return `true` if the embedder's [`AudioSource`] produces Opus
+    /// packets itself (10 ms frames at the stream's rate, as the server
+    /// decodes at most 480 samples per channel per packet).
+    ///
+    /// By default (`false`), sources produce [`RecordData::Pcm`]: with the
+    /// `opus` cargo feature (on by default) the client encodes it to Opus
+    /// when the server supports it and the stream is 48 kHz mono or
+    /// stereo, otherwise it is sent raw. Read when the record channel
+    /// connects and on each capture start.
     fn opus_record(&self) -> bool {
         false
     }
@@ -275,6 +295,8 @@ pub trait AudioHandler: Send + Sync {
 
     /// A playback fragment, to be played at multimedia time `mm_time`
     /// (see [`JitterBuffer`](crate::client::JitterBuffer) to schedule it).
+    /// PCM unless [`opus_playback`](Self::opus_playback) returned `true`
+    /// and the stream is Opus.
     /// Not called while the client-side mute
     /// ([`Client::set_playback_mute`](crate::client::Client::set_playback_mute))
     /// is on.
@@ -315,6 +337,8 @@ pub trait AudioHandler: Send + Sync {
     /// to send nothing. `params.mode` is [`AudioDataMode::OPUS`] only if
     /// [`opus_record`](Self::opus_record) returned `true` and the server
     /// supports Opus; the source must then produce [`RecordData::Opus`].
+    /// Otherwise it is [`AudioDataMode::RAW`] and the source produces
+    /// [`RecordData::Pcm`] (which the client may encode to Opus itself).
     fn record_start(&self, params: &AudioParams) -> Option<Box<dyn AudioSource>> {
         let _ = params;
         None
