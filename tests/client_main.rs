@@ -341,9 +341,9 @@ fn late_channel_list_is_accepted() {
     let srv = MockServer::new();
     let rec = Recorder::new();
     let (client, mut main) = connect(&srv, &rec);
-    main.send(&main_msg::channels_list(&[chan(ChannelType::PLAYBACK, 0)]));
+    main.send(&main_msg::channels_list(&[chan(ChannelType::SMARTCARD, 0)]));
     rec.wait_event(
-        |e| matches!(e, Event::ChannelSkipped { channel, .. } if *channel == ChannelType::PLAYBACK),
+        |e| matches!(e, Event::ChannelSkipped { channel, .. } if *channel == ChannelType::SMARTCARD),
     );
     client.close();
 }
