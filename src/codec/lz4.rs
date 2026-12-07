@@ -1,4 +1,7 @@
-//! `SPICE_IMAGE_TYPE_LZ4` decoder.
+//! LZ4: the `SPICE_IMAGE_TYPE_LZ4` image decoder ([`decode`]) and the
+//! single-block decoder for SpiceVMC `COMPRESSED_DATA` ([`decompress_block`]).
+//!
+//! # Images
 //!
 //! Payload layout (server `lz4-encoder.c`, client `canvas_get_lz4` in
 //! spice-common `canvas_base.c`):
@@ -25,6 +28,44 @@ use crate::codec::bitmap::rgb555_bgra;
 use crate::wire::consts::BitmapFmt;
 use crate::{Error, Pixmap, Result};
 use compcol::lz4::block;
+
+/// Upper bound on the output of [`decompress_block`] (16 MiB).
+///
+/// The server compresses SpiceVMC chunks of at most `BUF_SIZE` (64 KiB +
+/// 32) bytes (`spicevmc.cpp`), so anything near this is already hostile.
+pub const MAX_BLOCK_SIZE: usize = 16 << 20;
+
+/// Decompresses one independent raw LZ4 block (no frame header, no
+/// dictionary) that must expand to exactly `uncompressed_size` bytes.
+///
+/// This is the SpiceVMC `COMPRESSED_DATA` payload with
+/// `SPICE_DATA_COMPRESSION_TYPE_LZ4`: the server produces it with
+/// `LZ4_compress_default` and the receiver uses `LZ4_decompress_safe`,
+/// rejecting any size mismatch (`spicevmc.cpp`).
+///
+/// `uncompressed_size` above [`MAX_BLOCK_SIZE`] is rejected before any
+/// work, and decoding stops as soon as the output would exceed
+/// `uncompressed_size`, so a hostile block cannot cause a large allocation.
+pub fn decompress_block(data: &[u8], uncompressed_size: usize) -> Result<Vec<u8>> {
+    if uncompressed_size > MAX_BLOCK_SIZE {
+        return Err(Error::codec(format!(
+            "lz4: uncompressed size {uncompressed_size} exceeds {MAX_BLOCK_SIZE}"
+        )));
+    }
+    if data.is_empty() && uncompressed_size != 0 {
+        return Err(Error::codec("lz4: empty block"));
+    }
+    let mut out = Vec::new();
+    block::decode_block(data, &mut out, uncompressed_size)
+        .map_err(|e| Error::codec(format!("lz4: {e}")))?;
+    if out.len() != uncompressed_size {
+        return Err(Error::codec(format!(
+            "lz4: decoded {} bytes, expected {uncompressed_size}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
 
 /// Largest back-reference distance an LZ4 block can express.
 const LZ4_MAX_DISTANCE: usize = 65_535;
@@ -216,6 +257,61 @@ mod tests {
             pos = end;
         }
         out
+    }
+
+    #[test]
+    fn decompress_block_round_trip() {
+        let raw = pattern(70_000, 9);
+        let mut blk = Vec::new();
+        block::encode_block_level_dict(&[], &raw, &mut blk, 9);
+        assert!(blk.len() < raw.len());
+        assert_eq!(decompress_block(&blk, raw.len()).unwrap(), raw);
+        // Size mismatch either way is an error.
+        assert!(decompress_block(&blk, raw.len() - 1).is_err());
+        assert!(decompress_block(&blk, raw.len() + 1).is_err());
+        // Truncated block.
+        assert!(decompress_block(&blk[..blk.len() / 2], raw.len()).is_err());
+        // Empty.
+        assert_eq!(decompress_block(&[], 0).unwrap(), Vec::<u8>::new());
+        assert!(decompress_block(&[], 10).is_err());
+    }
+
+    #[test]
+    fn decompress_block_hostile_sizes() {
+        // Declared size over the cap: rejected up front.
+        assert!(decompress_block(&[0x10, 0], MAX_BLOCK_SIZE + 1).is_err());
+        assert!(decompress_block(&[0x10, 0], usize::MAX).is_err());
+        // A tiny "bomb": one literal then a 1-byte-offset match repeated as
+        // long as the length bytes allow (~255 bytes out per input byte).
+        let mut bomb = vec![0x1f, 0xaa, 0x01, 0x00];
+        bomb.extend(std::iter::repeat_n(255u8, 4000));
+        bomb.push(0);
+        bomb.extend_from_slice(&[0x50, 1, 2, 3, 4, 5]);
+        // Its real size is ~1 MiB; claiming less must stop early, not
+        // allocate the full expansion.
+        assert!(decompress_block(&bomb, 1000).is_err());
+        assert!(decompress_block(&bomb, MAX_BLOCK_SIZE).is_err());
+        let full = 1 + 4 + 15 + 4000 * 255 + 5;
+        assert_eq!(decompress_block(&bomb, full).unwrap().len(), full);
+        // Offset pointing before the start of the output.
+        assert!(decompress_block(&[0x10, 0xaa, 0x05, 0x00, 0x50, 1, 2, 3, 4, 5], 24).is_err());
+    }
+
+    #[test]
+    fn decompress_block_mutation_never_panics() {
+        let raw = pattern(4000, 3);
+        let mut blk = Vec::new();
+        block::encode_block_level_dict(&[], &raw, &mut blk, 9);
+        let mut s = 0x9e37_79b9u32;
+        for _ in 0..2000 {
+            let mut m = blk.clone();
+            for _ in 0..3 {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                let i = (s >> 8) as usize % m.len();
+                m[i] = (s >> 24) as u8;
+            }
+            let _ = decompress_block(&m, raw.len());
+        }
     }
 
     fn pattern(len: usize, seed: u32) -> Vec<u8> {

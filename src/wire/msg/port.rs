@@ -11,20 +11,25 @@
 //!
 //! With [`SpicevmcCap::DATA_COMPRESS_LZ4`] negotiated, the server may send
 //! `COMPRESSED_DATA` whose payload is a **raw LZ4 block** (no frame header)
-//! of `uncompressed_size` bytes. This module only exposes the header and the
-//! compressed bytes ([`CompressedData`]); decompression is left to the
-//! channel layer. A client that does not want to deal with it simply does
-//! not advertise the cap, and the server then only sends `DATA`.
+//! of `uncompressed_size` bytes. [`CompressedData`] exposes the header and the
+//! compressed bytes; [`CompressedData::decompress`] decodes them (via
+//! [`codec::lz4::decompress_block`](crate::codec::lz4::decompress_block),
+//! capped at [`MAX_BLOCK_SIZE`](crate::codec::lz4::MAX_BLOCK_SIZE)). A
+//! client that does not want to deal with it simply does not advertise the
+//! cap, and the server then only sends `DATA`.
 //!
 //! [`SpicevmcCap::DATA_COMPRESS_LZ4`]: crate::wire::consts::SpicevmcCap::DATA_COMPRESS_LZ4
 
+use std::borrow::Cow;
+
 use super::OutMessage;
-use crate::Result;
+use crate::codec::lz4;
 use crate::wire::consts::{
     DataCompressionType, PortEvent, PortMsg, PortMsgc, SpicevmcMsg, SpicevmcMsgc,
 };
 use crate::wire::reader::Reader;
 use crate::wire::writer::Writer;
+use crate::{Error, Result};
 
 /// `CompressedData` (`SPICE_MSG_SPICEVMC_COMPRESSED_DATA` body).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +57,30 @@ impl<'a> CompressedData<'a> {
             uncompressed_size,
             data: r.rest(),
         })
+    }
+
+    /// The decompressed payload: borrowed as is for
+    /// [`DataCompressionType::NONE`], decoded for
+    /// [`DataCompressionType::LZ4`] (a single raw LZ4 block that must expand
+    /// to exactly `uncompressed_size` bytes, at most
+    /// [`lz4::MAX_BLOCK_SIZE`]). Other compression types are
+    /// [`Error::Unsupported`].
+    pub fn decompress(&self) -> Result<Cow<'a, [u8]>> {
+        match self.compression {
+            DataCompressionType::NONE => Ok(Cow::Borrowed(self.data)),
+            DataCompressionType::LZ4 => {
+                let size = self
+                    .uncompressed_size
+                    .ok_or_else(|| Error::protocol("LZ4 compressed data without a size"))?;
+                let size = usize::try_from(size)
+                    .map_err(|_| Error::codec("lz4: uncompressed size too large"))?;
+                lz4::decompress_block(self.data, size).map(Cow::Owned)
+            }
+            t => Err(Error::unsupported(format!(
+                "SpiceVMC compression type {}",
+                t.0
+            ))),
+        }
     }
 }
 
@@ -220,6 +249,59 @@ mod tests {
         assert!(PortServerMsg::parse(202, &[]).is_err());
         assert_eq!(PortServerMsg::parse(103, &[]).unwrap(), None);
         assert_eq!(PortServerMsg::parse(203, &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn compressed_data_decompress() {
+        // NONE borrows.
+        let none = CompressedData {
+            compression: DataCompressionType::NONE,
+            uncompressed_size: None,
+            data: b"abc",
+        };
+        assert!(matches!(none.decompress().unwrap(), Cow::Borrowed(b"abc")));
+
+        // LZ4: 3 literals, an offset-3 match of 15 + 4 + 1 = 20 bytes,
+        // then the mandatory 5 trailing literals: 28 bytes.
+        let blk = [0x3f, b'x', b'y', b'z', 3, 0, 1, 0x50, 1, 2, 3, 4, 5];
+        let mut body = vec![1u8];
+        body.extend_from_slice(&28u32.to_le_bytes());
+        body.extend_from_slice(&blk);
+        let Some(PortServerMsg::CompressedData(c)) = PortServerMsg::parse(102, &body).unwrap()
+        else {
+            panic!("not compressed data");
+        };
+        let out = c.decompress().unwrap();
+        assert_eq!(out.len(), 28);
+        assert_eq!(&out[..9], b"xyzxyzxyz");
+        assert_eq!(&out[23..], &[1, 2, 3, 4, 5]);
+
+        // Wrong declared size, hostile size, missing size, unknown type.
+        let bad = |compression, uncompressed_size| CompressedData {
+            compression,
+            uncompressed_size,
+            data: &blk,
+        };
+        assert!(
+            bad(DataCompressionType::LZ4, Some(27))
+                .decompress()
+                .is_err()
+        );
+        assert!(
+            bad(DataCompressionType::LZ4, Some(29))
+                .decompress()
+                .is_err()
+        );
+        assert!(
+            bad(DataCompressionType::LZ4, Some(u32::MAX))
+                .decompress()
+                .is_err()
+        );
+        assert!(bad(DataCompressionType::LZ4, None).decompress().is_err());
+        assert!(matches!(
+            bad(DataCompressionType(9), Some(28)).decompress(),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     #[test]
