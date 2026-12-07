@@ -44,8 +44,8 @@ use spice::agent::{
 };
 use spice::client::TcpConnector;
 use spice::handler::{
-    AgentHandler, AudioHandler, ClipboardHandler, CursorHandler, DisplayHandler, Event,
-    EventHandler, FileTransferHandler, Handlers,
+    AgentHandler, AudioHandler, ClipboardHandler, CursorHandler, CursorImage, DisplayHandler,
+    Event, EventHandler, FileTransferHandler, Handlers,
 };
 use spice::wire::consts::{BaseMsg, BaseMsgc, ChannelType, CommonCap, MainMsgc, MouseMode};
 use spice::wire::header::Framing;
@@ -632,6 +632,14 @@ pub enum Rec {
     AgentConnected(bool),
     /// Agent caps announced.
     AgentCaps,
+    /// Cursor shape set.
+    CursorSet(CursorImage),
+    /// Cursor hidden.
+    CursorHide,
+    /// Cursor moved (server mouse mode).
+    CursorMove(i32, i32),
+    /// Cursor channel reset.
+    CursorReset,
     /// Anything else (free-form, for channel-specific tests).
     Other(String),
 }
@@ -748,5 +756,18 @@ impl AgentHandler for Recorder {
 }
 
 impl DisplayHandler for Recorder {}
-impl CursorHandler for Recorder {}
+impl CursorHandler for Recorder {
+    fn set_cursor(&self, cursor: &CursorImage) {
+        self.push(Rec::CursorSet(cursor.clone()));
+    }
+    fn hide_cursor(&self) {
+        self.push(Rec::CursorHide);
+    }
+    fn move_cursor(&self, x: i32, y: i32) {
+        self.push(Rec::CursorMove(x, y));
+    }
+    fn reset_cursor(&self) {
+        self.push(Rec::CursorReset);
+    }
+}
 impl AudioHandler for Recorder {}

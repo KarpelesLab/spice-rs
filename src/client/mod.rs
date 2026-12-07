@@ -14,6 +14,7 @@
 pub mod clock;
 pub(crate) mod conn;
 pub mod connector;
+pub(crate) mod cursor;
 pub(crate) mod inputs;
 mod jitter;
 pub(crate) mod main;
@@ -67,7 +68,8 @@ pub(crate) struct ChannelSpec {
 
 /// Registered sub-channel implementations. Channel modules add their spec
 /// here.
-pub(crate) static CHANNELS: &[ChannelSpec] = &[playback::SPEC, record::SPEC, inputs::SPEC];
+pub(crate) static CHANNELS: &[ChannelSpec] =
+    &[playback::SPEC, record::SPEC, inputs::SPEC, cursor::SPEC];
 
 // ---------------------------------------------------------------------------
 // Configuration
