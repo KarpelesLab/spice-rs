@@ -18,10 +18,13 @@ all-features = true
 name = "spice"
 
 [features]
-default = ["opus"]
+default = ["opus", "vp8"]
 # Opus playback decoding and record encoding (oxideav-opus). Without it,
 # Opus is only offered when the audio handler opts in to raw Opus.
 opus = ["dep:oxideav-opus"]
+# VP8 video stream decoding (oxideav-vp8). Without it, VP8 is only offered
+# when the display handler decodes it itself.
+vp8 = ["dep:oxideav-vp8"]
 
 [dependencies]
 # RSA-OAEP(SHA-1) ticket encryption to the server's 1024-bit SPKI key.
@@ -33,3 +36,6 @@ compcol = { version = "0.8.1", default-features = false, features = ["lz4", "zli
 # Opus decode (playback) and encode (record), behind the `opus` feature
 # (pure Rust; default features off to skip oxideav-core).
 oxideav-opus = { version = "0.0.17", optional = true, default-features = false }
+# VP8 video stream decoding, behind the `vp8` feature (pure Rust; default
+# features off to skip oxideav-core).
+oxideav-vp8 = { version = "0.2.10", optional = true, default-features = false }

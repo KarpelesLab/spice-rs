@@ -13,3 +13,4 @@ pub mod lz4;
 #[cfg(feature = "opus")]
 pub mod opus;
 pub mod quic;
+pub mod video;
