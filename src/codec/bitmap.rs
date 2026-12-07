@@ -1,6 +1,6 @@
 //! Uncompressed SPICE bitmaps (`SPICE_IMAGE_TYPE_BITMAP`) and palettes.
 //!
-//! A `SpiceBitmap` carries a [`BitmapFormat`], [`BitmapFlags`], width (`x`),
+//! A `SpiceBitmap` carries a [`BitmapFmt`], [`BitmapFlags`], width (`x`),
 //! height (`y`), a row `stride` in bytes, an optional palette (inline or by
 //! cache id) and the raw pixel rows. Rows are stored bottom-up unless
 //! [`BitmapFlags::TOP_DOWN`] is set.
@@ -26,35 +26,9 @@
 use crate::wire::Reader;
 use crate::{Error, Pixmap, Result};
 
-/// `SpiceBitmapFmt`.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct BitmapFormat(pub u8);
+pub use crate::wire::consts::{BitmapFlags, BitmapFmt};
 
-impl BitmapFormat {
-    /// Invalid.
-    pub const INVALID: BitmapFormat = BitmapFormat(0);
-    /// 1 bpp palette indices, least significant bit first.
-    pub const BIT1_LE: BitmapFormat = BitmapFormat(1);
-    /// 1 bpp palette indices, most significant bit first.
-    pub const BIT1_BE: BitmapFormat = BitmapFormat(2);
-    /// 4 bpp palette indices, low nibble first.
-    pub const BIT4_LE: BitmapFormat = BitmapFormat(3);
-    /// 4 bpp palette indices, high nibble first.
-    pub const BIT4_BE: BitmapFormat = BitmapFormat(4);
-    /// 8 bpp palette indices.
-    pub const BIT8: BitmapFormat = BitmapFormat(5);
-    /// 16 bpp `x1r5g5b5`, little-endian.
-    pub const BIT16: BitmapFormat = BitmapFormat(6);
-    /// 24 bpp `B, G, R`.
-    pub const BIT24: BitmapFormat = BitmapFormat(7);
-    /// 32 bpp `B, G, R, X`.
-    pub const BIT32: BitmapFormat = BitmapFormat(8);
-    /// 32 bpp `B, G, R, A` (premultiplied alpha).
-    pub const RGBA: BitmapFormat = BitmapFormat(9);
-    /// 8 bpp alpha-only mask.
-    pub const BIT8_A: BitmapFormat = BitmapFormat(10);
-
+impl BitmapFmt {
     /// Whether this format indexes a palette.
     pub fn uses_palette(self) -> bool {
         matches!(self.0, 1..=5)
@@ -63,7 +37,7 @@ impl BitmapFormat {
     /// Minimum bytes needed for one row of `width` pixels, or `None` for an
     /// unknown format or on overflow.
     pub fn row_bytes(self, width: u32) -> Option<usize> {
-        let w = width as usize;
+        let w = usize::try_from(width).ok()?;
         Some(match self.0 {
             1 | 2 => w.div_ceil(8),
             3 | 4 => w.div_ceil(2),
@@ -73,25 +47,6 @@ impl BitmapFormat {
             8 | 9 => w.checked_mul(4)?,
             _ => return None,
         })
-    }
-}
-
-/// `SpiceBitmapFlags`.
-#[repr(transparent)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct BitmapFlags(pub u8);
-
-impl BitmapFlags {
-    /// Store the inline palette in the palette cache.
-    pub const PAL_CACHE_ME: BitmapFlags = BitmapFlags(1 << 0);
-    /// The palette is a cache id instead of an inline palette.
-    pub const PAL_FROM_CACHE: BitmapFlags = BitmapFlags(1 << 1);
-    /// Rows are stored top-down (otherwise bottom-up).
-    pub const TOP_DOWN: BitmapFlags = BitmapFlags(1 << 2);
-
-    /// Whether all bits of `other` are set.
-    pub fn contains(self, other: BitmapFlags) -> bool {
-        self.0 & other.0 == other.0
     }
 }
 
@@ -175,11 +130,11 @@ pub(crate) fn rgb555_bgra(v: u16) -> [u8; 4] {
 ///
 /// `stride` is the source row pitch in bytes; `top_down` reflects
 /// [`BitmapFlags::TOP_DOWN`]. `palette` must be supplied for the palettized
-/// formats (see [`BitmapFormat::uses_palette`]); indices past its end decode
+/// formats (see [`BitmapFmt::uses_palette`]); indices past its end decode
 /// as opaque black. `data` must hold at least `stride * (height - 1)` bytes
 /// plus one full row; extra bytes are ignored.
 pub fn decode(
-    format: BitmapFormat,
+    format: BitmapFmt,
     width: u32,
     height: u32,
     stride: u32,
@@ -216,8 +171,8 @@ pub fn decode(
         let src = &data[sy * stride..sy * stride + row_bytes];
         let dst = out.row_mut(y).as_chunks_mut::<4>().0;
         match format {
-            BitmapFormat::BIT1_LE | BitmapFormat::BIT1_BE => {
-                let be = format == BitmapFormat::BIT1_BE;
+            BitmapFmt::BIT1_LE | BitmapFmt::BIT1_BE => {
+                let be = format == BitmapFmt::BIT1_BE;
                 let colors = [palette_lookup(pal, 0), palette_lookup(pal, 1)];
                 for (x, px) in dst.iter_mut().enumerate() {
                     let byte = src[x / 8];
@@ -225,8 +180,8 @@ pub fn decode(
                     *px = colors[usize::from((byte >> bit) & 1)];
                 }
             }
-            BitmapFormat::BIT4_LE | BitmapFormat::BIT4_BE => {
-                let be = format == BitmapFormat::BIT4_BE;
+            BitmapFmt::BIT4_LE | BitmapFmt::BIT4_BE => {
+                let be = format == BitmapFmt::BIT4_BE;
                 for (x, px) in dst.iter_mut().enumerate() {
                     let byte = src[x / 2];
                     let hi_first = (x % 2 == 0) == be;
@@ -234,27 +189,27 @@ pub fn decode(
                     *px = palette_lookup(pal, idx.into());
                 }
             }
-            BitmapFormat::BIT8 => {
+            BitmapFmt::BIT8 => {
                 for (px, &i) in dst.iter_mut().zip(src) {
                     *px = palette_lookup(pal, i.into());
                 }
             }
-            BitmapFormat::BIT16 => {
+            BitmapFmt::BIT16 => {
                 for (px, s) in dst.iter_mut().zip(src.as_chunks::<2>().0) {
                     *px = rgb555_bgra(u16::from_le_bytes(*s));
                 }
             }
-            BitmapFormat::BIT24 => {
+            BitmapFmt::BIT24 => {
                 for (px, s) in dst.iter_mut().zip(src.as_chunks::<3>().0) {
                     *px = [s[0], s[1], s[2], 0xff];
                 }
             }
-            BitmapFormat::BIT32 => {
+            BitmapFmt::BIT32 => {
                 for (px, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                     *px = [s[0], s[1], s[2], 0xff];
                 }
             }
-            BitmapFormat::RGBA => {
+            BitmapFmt::RGBA => {
                 for (px, s) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                     *px = *s;
                 }
@@ -309,13 +264,13 @@ mod tests {
     fn one_bit() {
         // 10 pixels wide, stride 2, top-down, one row.
         let d = [0b1010_0000, 0b0100_0000];
-        let be = decode(BitmapFormat::BIT1_BE, 10, 1, 2, true, &d, Some(&PAL)).unwrap();
+        let be = decode(BitmapFmt::BIT1_BE, 10, 1, 2, true, &d, Some(&PAL)).unwrap();
         let mut want = vec![BLACK; 10];
         want[0] = RED;
         want[2] = RED;
         want[9] = RED;
         assert_eq!(px(&be), want);
-        let le = decode(BitmapFormat::BIT1_LE, 10, 1, 2, true, &d, Some(&PAL)).unwrap();
+        let le = decode(BitmapFmt::BIT1_LE, 10, 1, 2, true, &d, Some(&PAL)).unwrap();
         let mut want = vec![BLACK; 10];
         want[5] = RED;
         want[7] = RED;
@@ -325,20 +280,20 @@ mod tests {
     #[test]
     fn four_bit_and_eight_bit() {
         let d = [0x12, 0x30];
-        let be = decode(BitmapFormat::BIT4_BE, 3, 1, 2, true, &d, Some(&PAL)).unwrap();
+        let be = decode(BitmapFmt::BIT4_BE, 3, 1, 2, true, &d, Some(&PAL)).unwrap();
         assert_eq!(px(&be), [RED, GREEN, BLUE]);
-        let le = decode(BitmapFormat::BIT4_LE, 3, 1, 2, true, &d, Some(&PAL)).unwrap();
+        let le = decode(BitmapFmt::BIT4_LE, 3, 1, 2, true, &d, Some(&PAL)).unwrap();
         assert_eq!(px(&le), [GREEN, RED, BLACK]);
         // Index 200 is past the palette: opaque black.
-        let p8 = decode(BitmapFormat::BIT8, 3, 1, 3, true, &[3, 200, 1], Some(&PAL)).unwrap();
+        let p8 = decode(BitmapFmt::BIT8, 3, 1, 3, true, &[3, 200, 1], Some(&PAL)).unwrap();
         assert_eq!(px(&p8), [BLUE, BLACK, RED]);
-        assert!(decode(BitmapFormat::BIT8, 1, 1, 1, true, &[0], None).is_err());
+        assert!(decode(BitmapFmt::BIT8, 1, 1, 1, true, &[0], None).is_err());
     }
 
     #[test]
     fn direct_formats() {
         let p = decode(
-            BitmapFormat::BIT16,
+            BitmapFmt::BIT16,
             2,
             1,
             4,
@@ -348,13 +303,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(px(&p), [RED, BLUE]);
-        let p = decode(BitmapFormat::BIT24, 1, 1, 3, true, &[1, 2, 3], None).unwrap();
+        let p = decode(BitmapFmt::BIT24, 1, 1, 3, true, &[1, 2, 3], None).unwrap();
         assert_eq!(px(&p), [[1, 2, 3, 0xff]]);
-        let p = decode(BitmapFormat::BIT32, 1, 1, 4, true, &[1, 2, 3, 0], None).unwrap();
+        let p = decode(BitmapFmt::BIT32, 1, 1, 4, true, &[1, 2, 3, 0], None).unwrap();
         assert_eq!(px(&p), [[1, 2, 3, 0xff]]);
-        let p = decode(BitmapFormat::RGBA, 1, 1, 4, true, &[1, 2, 3, 4], None).unwrap();
+        let p = decode(BitmapFmt::RGBA, 1, 1, 4, true, &[1, 2, 3, 4], None).unwrap();
         assert_eq!(px(&p), [[1, 2, 3, 4]]);
-        let p = decode(BitmapFormat::BIT8_A, 2, 1, 2, true, &[9, 0x80], None).unwrap();
+        let p = decode(BitmapFmt::BIT8_A, 2, 1, 2, true, &[9, 0x80], None).unwrap();
         assert_eq!(px(&p), [[0, 0, 0, 9], [0, 0, 0, 0x80]]);
     }
 
@@ -363,21 +318,21 @@ mod tests {
         // Two rows of one 24-bit pixel, stride 4 (one padding byte), last row
         // without padding.
         let d = [1, 1, 1, 0, 2, 2, 2];
-        let p = decode(BitmapFormat::BIT24, 1, 2, 4, false, &d, None).unwrap();
+        let p = decode(BitmapFmt::BIT24, 1, 2, 4, false, &d, None).unwrap();
         assert_eq!(px(&p), [[2, 2, 2, 0xff], [1, 1, 1, 0xff]]);
-        let p = decode(BitmapFormat::BIT24, 1, 2, 4, true, &d, None).unwrap();
+        let p = decode(BitmapFmt::BIT24, 1, 2, 4, true, &d, None).unwrap();
         assert_eq!(px(&p), [[1, 1, 1, 0xff], [2, 2, 2, 0xff]]);
     }
 
     #[test]
     fn rejects_bad_input() {
-        assert!(decode(BitmapFormat::INVALID, 1, 1, 4, true, &[0; 4], None).is_err());
-        assert!(decode(BitmapFormat(11), 1, 1, 4, true, &[0; 4], None).is_err());
-        assert!(decode(BitmapFormat::BIT32, 2, 1, 4, true, &[0; 8], None).is_err());
-        assert!(decode(BitmapFormat::BIT32, 1, 2, 4, true, &[0; 7], None).is_err());
+        assert!(decode(BitmapFmt::INVALID, 1, 1, 4, true, &[0; 4], None).is_err());
+        assert!(decode(BitmapFmt(11), 1, 1, 4, true, &[0; 4], None).is_err());
+        assert!(decode(BitmapFmt::BIT32, 2, 1, 4, true, &[0; 8], None).is_err());
+        assert!(decode(BitmapFmt::BIT32, 1, 2, 4, true, &[0; 7], None).is_err());
         assert!(
             decode(
-                BitmapFormat::BIT32,
+                BitmapFmt::BIT32,
                 u32::MAX,
                 u32::MAX,
                 u32::MAX,
@@ -389,7 +344,7 @@ mod tests {
         );
         assert!(
             decode(
-                BitmapFormat::BIT8,
+                BitmapFmt::BIT8,
                 1 << 20,
                 1 << 20,
                 1 << 20,
@@ -399,7 +354,7 @@ mod tests {
             )
             .is_err()
         );
-        let empty = decode(BitmapFormat::BIT32, 0, 5, 0, true, &[], None).unwrap();
+        let empty = decode(BitmapFmt::BIT32, 0, 5, 0, true, &[], None).unwrap();
         assert_eq!(empty.data.len(), 0);
     }
 
@@ -414,7 +369,7 @@ mod tests {
         };
         let buf: Vec<u8> = (0..4096).map(|_| rnd() as u8).collect();
         for _ in 0..5000 {
-            let fmt = BitmapFormat((rnd() % 12) as u8);
+            let fmt = BitmapFmt((rnd() % 12) as u8);
             let w = (rnd() % 70) as u32;
             let h = (rnd() % 70) as u32;
             let stride = (rnd() % 300) as u32;

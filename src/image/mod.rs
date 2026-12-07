@@ -47,11 +47,11 @@ use std::sync::Arc;
 pub use cache::{CachedImage, ImageCache, PaletteCache};
 pub use parse::{BitmapImage, Image, ImagePayload, JpegAlphaImage, LzPltImage, PaletteSource};
 
-use crate::codec::bitmap::{self, BitmapFlags, Palette};
+use crate::codec::bitmap::{self, Palette};
 use crate::codec::glz::GlzDictionary;
 use crate::codec::{jpeg, lz, lz4, quic};
 use crate::pixmap::Pixmap;
-use crate::wire::consts::{ImageFlags, JpegAlphaFlags, ResourceType};
+use crate::wire::consts::{BitmapFlags, ImageFlags, JpegAlphaFlags, ResourceType};
 pub use crate::wire::types::ImageDescriptor;
 use crate::wire::types::ResourceId;
 use crate::{Error, Result};

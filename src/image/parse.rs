@@ -9,9 +9,9 @@
 //! sized `stride * height`; parsing borrows it from the message without
 //! copying.
 
-use crate::codec::bitmap::{BitmapFlags, BitmapFormat, Palette};
+use crate::codec::bitmap::Palette;
 use crate::wire::Reader;
-use crate::wire::consts::{ImageType, JpegAlphaFlags};
+use crate::wire::consts::{BitmapFlags, BitmapFmt, ImageType, JpegAlphaFlags};
 use crate::wire::types::ImageDescriptor;
 use crate::{Error, Result};
 
@@ -44,7 +44,7 @@ impl PaletteSource {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitmapImage<'a> {
     /// Pixel format.
-    pub format: BitmapFormat,
+    pub format: BitmapFmt,
     /// Palette and orientation flags.
     pub flags: BitmapFlags,
     /// Width in pixels.
@@ -142,7 +142,7 @@ impl<'a> Image<'a> {
         let descriptor = ImageDescriptor::parse(r)?;
         let payload = match descriptor.image_type {
             ImageType::BITMAP => {
-                let format = BitmapFormat(r.u8()?);
+                let format = BitmapFmt(r.u8()?);
                 let flags = BitmapFlags(r.u8()?);
                 let width = r.u32()?;
                 let height = r.u32()?;

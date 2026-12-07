@@ -3,8 +3,8 @@
 //! hostile input.
 
 use super::*;
-use crate::codec::bitmap::BitmapFormat;
 use crate::wire::Writer;
+use crate::wire::consts::BitmapFmt;
 use crate::wire::consts::ImageType;
 
 /// Offset of the image inside the test message bodies (something must
@@ -76,7 +76,7 @@ fn finish_pal(mut wr: Writer, at: Option<usize>, pal: &Pal) -> Vec<u8> {
 fn bitmap_msg(
     id: u64,
     flags: ImageFlags,
-    fmt: BitmapFormat,
+    fmt: BitmapFmt,
     bflags: BitmapFlags,
     w: u32,
     h: u32,
@@ -203,7 +203,7 @@ fn bitmap_32bit_bottom_up_and_cache_hit() {
     let body = bitmap_msg(
         0x42,
         ImageFlags::CACHE_ME,
-        BitmapFormat::BIT32,
+        BitmapFmt::BIT32,
         BitmapFlags(0),
         2,
         2,
@@ -237,7 +237,7 @@ fn bitmap_without_cache_flag_is_not_cached() {
     let body = bitmap_msg(
         1,
         ImageFlags::EMPTY,
-        BitmapFormat::BIT24,
+        BitmapFmt::BIT24,
         BitmapFlags::TOP_DOWN,
         1,
         1,
@@ -263,7 +263,7 @@ fn palette_inline_cache_and_invalidation() {
         bitmap_msg(
             2,
             ImageFlags::EMPTY,
-            BitmapFormat::BIT8,
+            BitmapFmt::BIT8,
             BitmapFlags(bflags.0 | BitmapFlags::TOP_DOWN.0),
             2,
             1,
@@ -433,7 +433,7 @@ fn lz4_payload() {
     let raw = [10u8, 20, 30, 40].repeat(6);
     let mut blk = Vec::new();
     compcol::lz4::block::encode_block_level_dict(&[], &raw, &mut blk, 9);
-    let mut p = vec![1u8, BitmapFormat::BIT32.0];
+    let mut p = vec![1u8, BitmapFmt::BIT32.0];
     p.extend_from_slice(&(blk.len() as u32).to_be_bytes());
     p.extend_from_slice(&blk);
     let mut d = decoder();
@@ -470,7 +470,7 @@ fn jpeg_is_lossy_and_cache_replace() {
     let body = bitmap_msg(
         20,
         ImageFlags::CACHE_REPLACE_ME,
-        BitmapFormat::BIT32,
+        BitmapFmt::BIT32,
         BitmapFlags::TOP_DOWN,
         1,
         1,
@@ -569,7 +569,7 @@ fn inval_list_and_all_pixmaps() {
         bitmap_msg(
             id,
             ImageFlags::CACHE_ME,
-            BitmapFormat::BIT32,
+            BitmapFmt::BIT32,
             BitmapFlags(0),
             1,
             1,
@@ -607,7 +607,7 @@ fn cache_eviction_bounded_by_capacity() {
         let body = bitmap_msg(
             id,
             ImageFlags::CACHE_ME,
-            BitmapFormat::BIT32,
+            BitmapFmt::BIT32,
             BitmapFlags(0),
             2,
             2,
@@ -642,7 +642,7 @@ fn hostile_offsets_sizes_and_types() {
     let body = bitmap_msg(
         1,
         ImageFlags::EMPTY,
-        BitmapFormat::BIT32,
+        BitmapFmt::BIT32,
         BitmapFlags(0),
         u32::MAX,
         u32::MAX,
@@ -655,7 +655,7 @@ fn hostile_offsets_sizes_and_types() {
     let body = bitmap_msg(
         1,
         ImageFlags::CACHE_ME,
-        BitmapFormat::BIT32,
+        BitmapFmt::BIT32,
         BitmapFlags(0),
         1 << 20,
         1 << 20,
@@ -668,7 +668,7 @@ fn hostile_offsets_sizes_and_types() {
     let mut body = bitmap_msg(
         1,
         ImageFlags::EMPTY,
-        BitmapFormat::BIT8,
+        BitmapFmt::BIT8,
         BitmapFlags::TOP_DOWN,
         1,
         1,
@@ -705,7 +705,7 @@ fn corpus() -> Vec<Vec<u8>> {
     let rh = lz::header(&rgb).unwrap();
     let mut blk = Vec::new();
     compcol::lz4::block::encode_block_level_dict(&[], &[7; 24], &mut blk, 9);
-    let mut lz4p = vec![0u8, BitmapFormat::BIT24.0];
+    let mut lz4p = vec![0u8, BitmapFmt::BIT24.0];
     lz4p.extend_from_slice(&(blk.len() as u32).to_be_bytes());
     lz4p.extend_from_slice(&blk);
     let glz = glz_stream(0, &[[1, 2, 3]; 5]);
@@ -716,7 +716,7 @@ fn corpus() -> Vec<Vec<u8>> {
         bitmap_msg(
             1,
             ImageFlags::CACHE_ME,
-            BitmapFormat::BIT8,
+            BitmapFmt::BIT8,
             BitmapFlags::PAL_CACHE_ME,
             3,
             2,
