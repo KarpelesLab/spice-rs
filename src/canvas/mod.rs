@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 mod composite;
+mod convert;
 mod raster;
 mod region;
 mod sample;
@@ -23,6 +24,7 @@ mod surface;
 mod types;
 
 pub use composite::Composite;
+pub use convert::OwnedClip;
 pub use region::MAX_CLIP_RECTS;
 pub use surface::{AlphaBlend, Copy, Fill, Opaque, Rop3, Surface, Transparent};
 pub use types::{
