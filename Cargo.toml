@@ -25,3 +25,5 @@ default = []
 purecrypto = { version = "0.10.8", default-features = false, features = ["std", "rsa", "der", "hash", "rng", "linux-getrandom"] }
 # JPEG / MJPEG decoding (pure Rust; default features off to skip oxideav-core).
 oxideav-mjpeg = { version = "0.1.16", default-features = false }
+# LZ4 (SPICE_IMAGE_TYPE_LZ4) and zlib (ZLIB_GLZ_RGB) decompression.
+compcol = { version = "0.8.1", default-features = false, features = ["lz4", "zlib", "alloc"] }
