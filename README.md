@@ -37,6 +37,77 @@ yourself.
 - **Untrusted input is untrusted.** Every server-supplied length and offset is
   bounds-checked. Codecs are fuzzed.
 
+## Usage
+
+Implement the handler traits you care about (every method has a no-op
+default), bundle them in `Handlers` and connect. Callbacks run on the
+per-channel reader threads.
+
+```rust,no_run
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use spice::Pixmap;
+use spice::client::{Client, TcpConnector};
+use spice::handler::{DisplayHandler, Handlers};
+use spice::wire::types::Rect;
+
+/// Keeps a copy of the latest primary-surface frame.
+#[derive(Default)]
+struct Frame(Mutex<Option<Pixmap>>);
+
+impl DisplayHandler for Frame {
+    fn invalidate(&self, _display: u8, surface_id: u32, pixels: &Pixmap, _area: Rect) {
+        if surface_id == 0 {
+            // `pixels` is the whole surface (BGRA); `_area` is what changed.
+            *self.0.lock().unwrap() = Some(pixels.clone());
+        }
+    }
+}
+
+fn main() -> spice::Result<()> {
+    let frame = Arc::new(Frame::default());
+    let handlers = Handlers::new().with_display(frame.clone());
+    let client = Client::connect(TcpConnector::new("127.0.0.1:5900"), "password", handlers)?;
+
+    client.wait_closed(Some(Duration::from_secs(5))); // let some frames arrive
+    if let Some(p) = frame.0.lock().unwrap().as_ref() {
+        let rgba = p.to_rgba(); // tightly packed RGBA, ready for an image encoder
+        println!("{}x{} frame, {} bytes", p.width, p.height, rgba.len());
+    }
+    client.close();
+    Ok(())
+}
+```
+
+### Examples
+
+The [`examples/`](examples) directory has small command-line tools that use
+only `std` and this crate:
+
+```sh
+# Session id, channels, mouse modes, VM name/UUID, agent presence.
+cargo run --example info -- 127.0.0.1:5900 --password secret
+
+# Wait for the first full frame and save it as a binary PPM.
+# --wait-nonblack waits until a non-black pixel appears instead.
+cargo run --example screenshot -- 127.0.0.1:5900 --out shot.ppm --timeout 30
+
+# Print the guest clipboard text whenever the guest copies (needs spice-vdagent).
+cargo run --example clipboard -- 127.0.0.1:5900
+```
+
+To try them against a local QEMU without a guest image (SeaBIOS draws its
+text screen on the QXL display):
+
+```sh
+qemu-system-x86_64 -nodefaults -vga qxl -display none -m 256 \
+    -spice port=5900,addr=127.0.0.1,disable-ticketing=on
+```
+
+The `Interop` CI workflow runs these examples against QEMU on every push,
+with and without a password.
+
 ## Planned feature set
 
 | Area | Go upstream | spice-rs target |
