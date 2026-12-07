@@ -1063,3 +1063,1117 @@ pub fn preferred_video_codec_type(codecs: &[VideoCodecType]) -> OutMessage {
     }
     OutMessage::new(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE, w.into_vec())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::consts::{MaskFlags, ResourceType};
+    use crate::wire::types::Pattern;
+
+    const R1: Rect = Rect {
+        top: 1,
+        left: 2,
+        bottom: 30,
+        right: 40,
+    };
+    const R2: Rect = Rect {
+        top: 5,
+        left: 6,
+        bottom: 7,
+        right: 8,
+    };
+
+    fn parse(t: DisplayMsg, b: &[u8]) -> DisplayMessage<'_> {
+        DisplayMessage::parse(t.0, b)
+            .expect("parse ok")
+            .expect("known id")
+    }
+
+    /// `DisplayBase` with surface 1, box `R1` and the given clip.
+    fn base(w: &mut Writer, clip: Option<&[Rect]>) {
+        w.u32(1);
+        R1.write(w);
+        match clip {
+            None => {
+                w.u8(0);
+            }
+            Some(rs) => {
+                w.u8(1).u32(rs.len() as u32);
+                for r in rs {
+                    r.write(w);
+                }
+            }
+        }
+    }
+
+    fn base_val(clip: Option<&[Rect]>) -> DisplayBase {
+        DisplayBase {
+            surface_id: 1,
+            bbox: R1,
+            clip: clip.map_or(Clip::None, |c| Clip::Rects(c.to_vec())),
+        }
+    }
+
+    /// A `QMask` without bitmap.
+    fn no_mask(w: &mut Writer) {
+        w.u8(0).i32(0).i32(0).u32(0);
+    }
+
+    /// Writes a placeholder pointer and returns its position for patching.
+    fn ptr_slot(w: &mut Writer) -> usize {
+        let at = w.len();
+        w.u32(0);
+        at
+    }
+
+    /// Points the slot at the current end and appends a fake image.
+    fn fake_image(w: &mut Writer, slot: usize, tag: u8) {
+        let off = w.len() as u32;
+        w.patch_u32(slot, off);
+        w.bytes(&[tag; 18]);
+    }
+
+    fn transform_bytes(w: &mut Writer, base: u32) {
+        for i in 0..6 {
+            w.u32(base + i);
+        }
+    }
+
+    /// One golden body per message type; `strict` means the body has no
+    /// pointer targets or opaque tail, so every strict prefix must fail.
+    struct Golden {
+        t: DisplayMsg,
+        body: Vec<u8>,
+        strict: bool,
+    }
+
+    fn g(t: DisplayMsg, w: Writer, strict: bool) -> Golden {
+        Golden {
+            t,
+            body: w.into_vec(),
+            strict,
+        }
+    }
+
+    fn golden_fill() -> Writer {
+        // base (no clip) | brush PATTERN(ptr, pos) | ropd | qmask(flags, pos, ptr) | images
+        let mut w = Writer::new();
+        base(&mut w, None);
+        w.u8(2);
+        let pat = ptr_slot(&mut w);
+        w.i32(-3).i32(4);
+        w.u16(Ropd::OP_XOR.0);
+        w.u8(1).i32(9).i32(10);
+        let mask = ptr_slot(&mut w);
+        fake_image(&mut w, pat, 0xa1);
+        fake_image(&mut w, mask, 0xa2);
+        w
+    }
+
+    fn golden_copy() -> Writer {
+        let mut w = Writer::new();
+        base(&mut w, Some(&[R2]));
+        let src = ptr_slot(&mut w);
+        R2.write(&mut w);
+        w.u16(Ropd::OP_PUT.0).u8(ImageScaleMode::NEAREST.0);
+        no_mask(&mut w);
+        fake_image(&mut w, src, 0xc0);
+        w
+    }
+
+    fn golden_stroke() -> Writer {
+        // base | path ptr | line attr (STYLED, nseg=2, style ptr) | brush SOLID | modes
+        // | path: 2 segments | style: 2 × fixed
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let path = ptr_slot(&mut w);
+        w.u8(LineFlags::STYLED.0).u8(2);
+        let style = ptr_slot(&mut w);
+        w.u8(1).u32(0x00ff_00ff);
+        w.u16(Ropd::OP_PUT.0).u16(Ropd::OP_OR.0);
+        let off = w.len() as u32;
+        w.patch_u32(path, off);
+        w.u32(2);
+        w.u8((PathFlags::BEGIN | PathFlags::BEZIER).0).u32(3);
+        for i in 0..3 {
+            w.i32(i * 16).i32(i * 32);
+        }
+        w.u8((PathFlags::END | PathFlags::CLOSE).0).u32(0);
+        let off = w.len() as u32;
+        w.patch_u32(style, off);
+        w.i32(0x40).i32(0x20);
+        w
+    }
+
+    fn golden_text() -> Writer {
+        // base | string ptr | back_area | fore brush SOLID | back brush NONE | modes
+        // | string: 2 A1 glyphs (9x2 → 2 bytes/row, 3x1 → 1 byte)
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let s = ptr_slot(&mut w);
+        R2.write(&mut w);
+        w.u8(1).u32(0xffff_ffff);
+        w.u8(0);
+        w.u16(Ropd::OP_PUT.0).u16(0);
+        let off = w.len() as u32;
+        w.patch_u32(s, off);
+        w.u16(2)
+            .u8((StringFlags::RASTER_A1 | StringFlags::RASTER_TOP_DOWN).0);
+        w.i32(10).i32(20).i32(0).i32(-2).u16(9).u16(2);
+        w.bytes(&[1, 2, 3, 4]);
+        w.i32(19).i32(20).i32(1).i32(-1).u16(3).u16(1);
+        w.bytes(&[0xe0]);
+        w
+    }
+
+    fn golden_composite() -> Writer {
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let flags = CompositeFlags::HAS_MASK
+            | CompositeFlags::HAS_SRC_TRANSFORM
+            | CompositeFlags::HAS_MASK_TRANSFORM
+            | CompositeFlags(3); // op = 3 (OVER)
+        w.u32(flags.0);
+        let src = ptr_slot(&mut w);
+        let mask = ptr_slot(&mut w);
+        transform_bytes(&mut w, 0x10000);
+        transform_bytes(&mut w, 0x20000);
+        w.i16(-1).i16(2).i16(3).i16(-4);
+        fake_image(&mut w, src, 0x51);
+        fake_image(&mut w, mask, 0x52);
+        w
+    }
+
+    fn goldens() -> Vec<Golden> {
+        let mut v = vec![];
+        let mut w = Writer::new();
+        w.u32(1024).u32(768).u32(32);
+        v.push(g(DisplayMsg::MODE, w, true));
+        v.push(g(DisplayMsg::MARK, Writer::new(), true));
+        v.push(g(DisplayMsg::RESET, Writer::new(), true));
+
+        let mut w = Writer::new();
+        base(&mut w, Some(&[R1, R2]));
+        w.i32(-5).i32(6);
+        v.push(g(DisplayMsg::COPY_BITS, w, true));
+
+        let mut w = Writer::new();
+        w.u16(2).u8(1).u64(0x1122).u8(1).u64(u64::MAX);
+        v.push(g(DisplayMsg::INVAL_LIST, w, true));
+
+        let mut w = Writer::new();
+        w.u8(1).u8(2).u8(0).u64(99);
+        v.push(g(DisplayMsg::INVAL_ALL_PIXMAPS, w, true));
+
+        let mut w = Writer::new();
+        w.u64(0xdead);
+        v.push(g(DisplayMsg::INVAL_PALETTE, w, true));
+        v.push(g(DisplayMsg::INVAL_ALL_PALETTES, Writer::new(), true));
+
+        let mut w = Writer::new();
+        w.u32(0).u32(7).u8(1).u8(VideoCodecType::VP8.0).u64(123456);
+        w.u32(640).u32(480).u32(320).u32(240);
+        R1.write(&mut w);
+        w.u8(1).u32(1);
+        R2.write(&mut w);
+        v.push(g(DisplayMsg::STREAM_CREATE, w, true));
+
+        let mut w = Writer::new();
+        w.u32(7).u32(5000).u32(3).bytes(&[0xff, 0xd8, 0xff]);
+        v.push(g(DisplayMsg::STREAM_DATA, w, true));
+
+        let mut w = Writer::new();
+        w.u32(7).u8(0);
+        v.push(g(DisplayMsg::STREAM_CLIP, w, true));
+
+        let mut w = Writer::new();
+        w.u32(7);
+        v.push(g(DisplayMsg::STREAM_DESTROY, w, true));
+        v.push(g(DisplayMsg::STREAM_DESTROY_ALL, Writer::new(), true));
+
+        v.push(g(DisplayMsg::DRAW_FILL, golden_fill(), false));
+
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let src = ptr_slot(&mut w);
+        R2.write(&mut w);
+        w.u8(1).u32(0x0012_3456);
+        w.u16(Ropd::OP_AND.0).u8(0);
+        no_mask(&mut w);
+        fake_image(&mut w, src, 0xb0);
+        v.push(g(DisplayMsg::DRAW_OPAQUE, w, false));
+
+        v.push(g(DisplayMsg::DRAW_COPY, golden_copy(), false));
+        v.push(g(DisplayMsg::DRAW_BLEND, golden_copy(), false));
+
+        for t in [
+            DisplayMsg::DRAW_BLACKNESS,
+            DisplayMsg::DRAW_WHITENESS,
+            DisplayMsg::DRAW_INVERS,
+        ] {
+            let mut w = Writer::new();
+            base(&mut w, None);
+            no_mask(&mut w);
+            v.push(g(t, w, true));
+        }
+
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let src = ptr_slot(&mut w);
+        R2.write(&mut w);
+        w.u8(0);
+        w.u8(0x96).u8(1);
+        no_mask(&mut w);
+        fake_image(&mut w, src, 0xd0);
+        v.push(g(DisplayMsg::DRAW_ROP3, w, false));
+
+        v.push(g(DisplayMsg::DRAW_STROKE, golden_stroke(), false));
+        v.push(g(DisplayMsg::DRAW_TEXT, golden_text(), false));
+
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let src = ptr_slot(&mut w);
+        R2.write(&mut w);
+        w.u32(0xff00ff).u32(0x00ff_00ff);
+        fake_image(&mut w, src, 0xe0);
+        v.push(g(DisplayMsg::DRAW_TRANSPARENT, w, false));
+
+        let mut w = Writer::new();
+        base(&mut w, None);
+        w.u8(AlphaFlags::SRC_SURFACE_HAS_ALPHA.0).u8(0x80);
+        let src = ptr_slot(&mut w);
+        R2.write(&mut w);
+        fake_image(&mut w, src, 0xf0);
+        v.push(g(DisplayMsg::DRAW_ALPHA_BLEND, w, false));
+
+        let mut w = Writer::new();
+        w.u32(0)
+            .u32(1920)
+            .u32(1080)
+            .u32(SurfaceFmt::FMT_32_XRGB.0)
+            .u32(SurfaceFlags::PRIMARY.0);
+        v.push(g(DisplayMsg::SURFACE_CREATE, w, true));
+
+        let mut w = Writer::new();
+        w.u32(3);
+        v.push(g(DisplayMsg::SURFACE_DESTROY, w, true));
+
+        let mut w = Writer::new();
+        w.u32(7).u32(6000).u32(160).u32(120);
+        R2.write(&mut w);
+        w.u32(2).bytes(&[9, 8]);
+        v.push(g(DisplayMsg::STREAM_DATA_SIZED, w, true));
+
+        let mut w = Writer::new();
+        w.u16(2).u16(4);
+        w.u32(0).u32(0).u32(1024).u32(768).u32(0).u32(0).u32(0);
+        w.u32(1).u32(0).u32(800).u32(600).u32(1024).u32(0).u32(0);
+        v.push(g(DisplayMsg::MONITORS_CONFIG, w, true));
+
+        v.push(g(DisplayMsg::DRAW_COMPOSITE, golden_composite(), false));
+
+        let mut w = Writer::new();
+        w.u32(7).u32(42).u32(30).u32(100);
+        v.push(g(DisplayMsg::STREAM_ACTIVATE_REPORT, w, true));
+
+        let mut w = Writer::new();
+        w.u32(800).u32(600).u32(3200).u32(0x3432_5258).u32(1);
+        v.push(g(DisplayMsg::GL_SCANOUT_UNIX, w, true));
+
+        let mut w = Writer::new();
+        w.u32(1).u32(2).u32(3).u32(4);
+        v.push(g(DisplayMsg::GL_DRAW, w, true));
+
+        let mut w = Writer::new();
+        w.bytes(b"q");
+        v.push(g(DisplayMsg::QUALITY_INDICATOR, w, false));
+
+        let mut w = Writer::new();
+        w.u32(800).u32(600).u32(0x3432_5258).u32(0).u8(2).u64(7);
+        w.u32(0).u32(3200).u32(4096).u32(1600);
+        v.push(g(DisplayMsg::GL_SCANOUT2_UNIX, w, true));
+        v
+    }
+
+    fn find(gs: &[Golden], t: DisplayMsg) -> &[u8] {
+        &gs.iter().find(|g| g.t == t).expect("golden").body
+    }
+
+    #[test]
+    fn every_message_type_has_a_golden() {
+        let gs = goldens();
+        for g in &gs {
+            let m = parse(g.t, &g.body);
+            assert_eq!(m.msg_type(), g.t);
+        }
+        // Every server message id of DisplayChannel in spice.proto.
+        assert_eq!(gs.len(), 35);
+    }
+
+    #[test]
+    fn simple_messages() {
+        let gs = goldens();
+        let get = |t: DisplayMsg| parse(t, find(&gs, t));
+        assert_eq!(
+            get(DisplayMsg::MODE),
+            DisplayMessage::Mode(Mode {
+                x_res: 1024,
+                y_res: 768,
+                bits: 32
+            })
+        );
+        assert_eq!(get(DisplayMsg::MARK), DisplayMessage::Mark);
+        assert_eq!(get(DisplayMsg::RESET), DisplayMessage::Reset);
+        assert_eq!(
+            get(DisplayMsg::INVAL_ALL_PALETTES),
+            DisplayMessage::InvalAllPalettes
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_DESTROY_ALL),
+            DisplayMessage::StreamDestroyAll
+        );
+        let cb = get(DisplayMsg::COPY_BITS);
+        assert_eq!(cb.base(), Some(&base_val(Some(&[R1, R2]))));
+        assert_eq!(
+            cb,
+            DisplayMessage::CopyBits(CopyBits {
+                base: base_val(Some(&[R1, R2])),
+                src_pos: Point { x: -5, y: 6 }
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::INVAL_LIST),
+            DisplayMessage::InvalList(vec![
+                ResourceId {
+                    resource_type: ResourceType::PIXMAP.0,
+                    id: 0x1122
+                },
+                ResourceId {
+                    resource_type: 1,
+                    id: u64::MAX
+                }
+            ])
+        );
+        assert_eq!(
+            get(DisplayMsg::INVAL_ALL_PIXMAPS),
+            DisplayMessage::InvalAllPixmaps(vec![ChannelWait {
+                channel_type: 2,
+                channel_id: 0,
+                message_serial: 99
+            }])
+        );
+        assert_eq!(
+            get(DisplayMsg::INVAL_PALETTE),
+            DisplayMessage::InvalPalette(0xdead)
+        );
+        assert_eq!(
+            get(DisplayMsg::SURFACE_CREATE),
+            DisplayMessage::SurfaceCreate(SurfaceCreate {
+                surface_id: 0,
+                width: 1920,
+                height: 1080,
+                format: SurfaceFmt::FMT_32_XRGB,
+                flags: SurfaceFlags::PRIMARY
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::SURFACE_DESTROY),
+            DisplayMessage::SurfaceDestroy(3)
+        );
+        assert_eq!(
+            get(DisplayMsg::MONITORS_CONFIG),
+            DisplayMessage::MonitorsConfig(MonitorsConfig {
+                max_allowed: 4,
+                heads: vec![
+                    Head {
+                        monitor_id: 0,
+                        surface_id: 0,
+                        width: 1024,
+                        height: 768,
+                        x: 0,
+                        y: 0,
+                        flags: 0
+                    },
+                    Head {
+                        monitor_id: 1,
+                        surface_id: 0,
+                        width: 800,
+                        height: 600,
+                        x: 1024,
+                        y: 0,
+                        flags: 0
+                    }
+                ]
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_ACTIVATE_REPORT),
+            DisplayMessage::StreamActivateReport(StreamActivateReport {
+                stream_id: 7,
+                unique_id: 42,
+                max_window_size: 30,
+                timeout_ms: 100
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::GL_SCANOUT_UNIX),
+            DisplayMessage::GlScanoutUnix(GlScanoutUnix {
+                width: 800,
+                height: 600,
+                stride: 3200,
+                drm_fourcc_format: 0x3432_5258,
+                flags: GlScanoutFlags::Y0TOP
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::GL_SCANOUT2_UNIX),
+            DisplayMessage::GlScanout2Unix(GlScanout2Unix {
+                width: 800,
+                height: 600,
+                fourcc: 0x3432_5258,
+                flags: GlScanoutFlags::EMPTY,
+                modifier: 7,
+                planes: vec![
+                    GlPlane {
+                        offset: 0,
+                        stride: 3200
+                    },
+                    GlPlane {
+                        offset: 4096,
+                        stride: 1600
+                    }
+                ]
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::GL_DRAW),
+            DisplayMessage::GlDraw(GlDraw {
+                x: 1,
+                y: 2,
+                w: 3,
+                h: 4
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::QUALITY_INDICATOR),
+            DisplayMessage::QualityIndicator(b"q")
+        );
+        assert_eq!(get(DisplayMsg::MARK).base(), None);
+    }
+
+    #[test]
+    fn unknown_ids_are_none() {
+        for t in [0u16, 1, 4, 7, 100, 109, 121, 127, 301, 324, 1000] {
+            assert_eq!(DisplayMessage::parse(t, &[0; 64]).unwrap(), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn stream_messages() {
+        let gs = goldens();
+        let get = |t: DisplayMsg| parse(t, find(&gs, t));
+        assert_eq!(
+            get(DisplayMsg::STREAM_CREATE),
+            DisplayMessage::StreamCreate(StreamCreate {
+                surface_id: 0,
+                id: 7,
+                flags: StreamFlags::TOP_DOWN,
+                codec_type: VideoCodecType::VP8,
+                stamp: 123456,
+                stream_width: 640,
+                stream_height: 480,
+                src_width: 320,
+                src_height: 240,
+                dest: R1,
+                clip: Clip::Rects(vec![R2]),
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_DATA),
+            DisplayMessage::StreamData(StreamData {
+                id: 7,
+                multi_media_time: 5000,
+                data: &[0xff, 0xd8, 0xff]
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_DATA_SIZED),
+            DisplayMessage::StreamDataSized(StreamDataSized {
+                id: 7,
+                multi_media_time: 6000,
+                width: 160,
+                height: 120,
+                dest: R2,
+                data: &[9, 8]
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_CLIP),
+            DisplayMessage::StreamClip(StreamClip {
+                id: 7,
+                clip: Clip::None
+            })
+        );
+        assert_eq!(
+            get(DisplayMsg::STREAM_DESTROY),
+            DisplayMessage::StreamDestroy(7)
+        );
+
+        // Lying data_size.
+        let mut w = Writer::new();
+        w.u32(7).u32(0).u32(4).bytes(&[1, 2, 3]);
+        assert!(DisplayMessage::parse(DisplayMsg::STREAM_DATA.0, w.as_slice()).is_err());
+        let mut w = Writer::new();
+        w.u32(7).u32(0).u32(1).u32(1);
+        R2.write(&mut w);
+        w.u32(u32::MAX).bytes(&[0; 8]);
+        assert!(DisplayMessage::parse(DisplayMsg::STREAM_DATA_SIZED.0, w.as_slice()).is_err());
+        // Trailing bytes after the payload are ignored.
+        let mut w = Writer::new();
+        w.u32(7).u32(0).u32(1).bytes(&[1, 2, 3]);
+        let b = w.into_vec();
+        let DisplayMessage::StreamData(d) = parse(DisplayMsg::STREAM_DATA, &b) else {
+            panic!()
+        };
+        assert_eq!(d.data, &[1]);
+    }
+
+    #[test]
+    fn fill_pattern_brush_and_mask_resolve() {
+        let w = golden_fill();
+        let body = w.as_slice();
+        // Fixed part: base 21 + brush 13 + ropd 2 + qmask 13 = 49; images at 49 and 67.
+        assert_eq!(body.len(), 49 + 36);
+        let m = parse(DisplayMsg::DRAW_FILL, body);
+        assert_eq!(m.base(), Some(&base_val(None)));
+        let DisplayMessage::DrawFill(f) = m else {
+            panic!()
+        };
+        assert_eq!(
+            f.brush,
+            Brush::Pattern(Pattern {
+                image: ImagePtr(49),
+                pos: Point { x: -3, y: 4 }
+            })
+        );
+        assert_eq!(f.rop, Ropd::OP_XOR);
+        assert_eq!(f.mask.flags, MaskFlags::INVERS);
+        assert_eq!(f.mask.pos, Point { x: 9, y: 10 });
+        assert_eq!(f.mask.bitmap, Some(ImagePtr(67)));
+        let r = Reader::new(body);
+        assert_eq!(ImagePtr(49).resolve(&r).unwrap().u8().unwrap(), 0xa1);
+        assert_eq!(ImagePtr(67).resolve(&r).unwrap().u8().unwrap(), 0xa2);
+    }
+
+    #[test]
+    fn image_ops() {
+        let gs = goldens();
+        let get = |t: DisplayMsg| parse(t, find(&gs, t));
+        // base with one clip rect = 4 + 16 + 1 + 4 + 16 = 41; + ptr 4 + rect 16 +
+        // ropd 2 + scale 1 + mask 13 = 77.
+        let expect = DrawCopy {
+            base: base_val(Some(&[R2])),
+            src_bitmap: Some(ImagePtr(77)),
+            src_area: R2,
+            rop: Ropd::OP_PUT,
+            scale_mode: ImageScaleMode::NEAREST,
+            mask: QMask::default(),
+        };
+        assert_eq!(
+            get(DisplayMsg::DRAW_COPY),
+            DisplayMessage::DrawCopy(expect.clone())
+        );
+        assert_eq!(
+            get(DisplayMsg::DRAW_BLEND),
+            DisplayMessage::DrawBlend(expect)
+        );
+
+        // base 21 + ptr 4 + rect 16 + brush 5 + ropd 2 + scale 1 + mask 13 = 62.
+        assert_eq!(
+            get(DisplayMsg::DRAW_OPAQUE),
+            DisplayMessage::DrawOpaque(DrawOpaque {
+                base: base_val(None),
+                src_bitmap: Some(ImagePtr(62)),
+                src_area: R2,
+                brush: Brush::Solid(0x0012_3456),
+                rop: Ropd::OP_AND,
+                scale_mode: ImageScaleMode::INTERPOLATE,
+                mask: QMask::default(),
+            })
+        );
+        // base 21 + ptr 4 + rect 16 + brush 1 + rop3 1 + scale 1 + mask 13 = 57.
+        assert_eq!(
+            get(DisplayMsg::DRAW_ROP3),
+            DisplayMessage::DrawRop3(DrawRop3 {
+                base: base_val(None),
+                src_bitmap: Some(ImagePtr(57)),
+                src_area: R2,
+                brush: Brush::None,
+                rop3: 0x96,
+                scale_mode: ImageScaleMode::NEAREST,
+                mask: QMask::default(),
+            })
+        );
+        // base 21 + ptr 4 + rect 16 + 2 × u32 = 49.
+        assert_eq!(
+            get(DisplayMsg::DRAW_TRANSPARENT),
+            DisplayMessage::DrawTransparent(DrawTransparent {
+                base: base_val(None),
+                src_bitmap: Some(ImagePtr(49)),
+                src_area: R2,
+                src_color: 0xff00ff,
+                true_color: 0x00ff_00ff,
+            })
+        );
+        // base 21 + 2 + ptr 4 + rect 16 = 43.
+        assert_eq!(
+            get(DisplayMsg::DRAW_ALPHA_BLEND),
+            DisplayMessage::DrawAlphaBlend(DrawAlphaBlend {
+                base: base_val(None),
+                alpha_flags: AlphaFlags::SRC_SURFACE_HAS_ALPHA,
+                alpha: 0x80,
+                src_bitmap: Some(ImagePtr(43)),
+                src_area: R2,
+            })
+        );
+        let masked = DrawMasked {
+            base: base_val(None),
+            mask: QMask::default(),
+        };
+        assert_eq!(
+            get(DisplayMsg::DRAW_BLACKNESS),
+            DisplayMessage::DrawBlackness(masked.clone())
+        );
+        assert_eq!(
+            get(DisplayMsg::DRAW_WHITENESS),
+            DisplayMessage::DrawWhiteness(masked.clone())
+        );
+        assert_eq!(
+            get(DisplayMsg::DRAW_INVERS),
+            DisplayMessage::DrawInvers(masked)
+        );
+
+        // NULL src_bitmap is accepted.
+        let mut w = Writer::new();
+        base(&mut w, None);
+        w.u32(0);
+        R2.write(&mut w);
+        w.u16(0).u8(0);
+        no_mask(&mut w);
+        let DisplayMessage::DrawCopy(c) = parse(DisplayMsg::DRAW_COPY, w.as_slice()) else {
+            panic!()
+        };
+        assert_eq!(c.src_bitmap, None);
+    }
+
+    #[test]
+    fn stroke_path_and_style() {
+        let w = golden_stroke();
+        let DisplayMessage::DrawStroke(s) = parse(DisplayMsg::DRAW_STROKE, w.as_slice()) else {
+            panic!()
+        };
+        assert_eq!(s.base, base_val(None));
+        assert_eq!(s.path.len(), 2);
+        assert_eq!(s.path[0].flags, PathFlags::BEGIN | PathFlags::BEZIER);
+        assert_eq!(
+            s.path[0].points,
+            vec![
+                PointFix { x: 0, y: 0 },
+                PointFix { x: 16, y: 32 },
+                PointFix { x: 32, y: 64 }
+            ]
+        );
+        assert_eq!(s.path[1].flags, PathFlags::END | PathFlags::CLOSE);
+        assert!(s.path[1].points.is_empty());
+        assert_eq!(
+            s.attr,
+            LineAttr {
+                flags: LineFlags::STYLED,
+                style: vec![0x40, 0x20]
+            }
+        );
+        assert_eq!(s.brush, Brush::Solid(0x00ff_00ff));
+        assert_eq!(s.fore_mode, Ropd::OP_PUT);
+        assert_eq!(s.back_mode, Ropd::OP_OR);
+
+        // Unstyled: no nseg/style pointer on the wire.
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let path = ptr_slot(&mut w);
+        w.u8(0).u8(0).u16(0).u16(0);
+        let off = w.len() as u32;
+        w.patch_u32(path, off);
+        w.u32(0);
+        let DisplayMessage::DrawStroke(s) = parse(DisplayMsg::DRAW_STROKE, w.as_slice()) else {
+            panic!()
+        };
+        assert!(s.path.is_empty());
+        assert_eq!(s.attr, LineAttr::default());
+        assert_eq!(s.brush, Brush::None);
+    }
+
+    /// A `DRAW_TEXT` with a single 3x2 glyph of the given depth.
+    fn text_one_glyph(flags: StringFlags, raster: usize) -> Writer {
+        let mut w = Writer::new();
+        base(&mut w, None);
+        // string follows base 21 + ptr 4 + rect 16 + 2 brushes 2 + modes 4.
+        w.u32(21 + 4 + 16 + 2 + 4);
+        R2.write(&mut w);
+        w.u8(0).u8(0).u16(0).u16(0);
+        w.u16(1).u8(flags.0);
+        w.i32(0).i32(0).i32(0).i32(0).u16(3).u16(2);
+        w.bytes(&vec![7; raster]);
+        w
+    }
+
+    #[test]
+    fn text_glyphs() {
+        let w = golden_text();
+        let DisplayMessage::DrawText(t) = parse(DisplayMsg::DRAW_TEXT, w.as_slice()) else {
+            panic!()
+        };
+        assert_eq!(t.base, base_val(None));
+        assert_eq!(t.back_area, R2);
+        assert_eq!(t.fore_brush, Brush::Solid(0xffff_ffff));
+        assert_eq!(t.back_brush, Brush::None);
+        assert_eq!(t.fore_mode, Ropd::OP_PUT);
+        assert_eq!(t.string.bpp(), Some(1));
+        assert_eq!(
+            t.string.glyphs,
+            vec![
+                RasterGlyph {
+                    render_pos: Point { x: 10, y: 20 },
+                    glyph_origin: Point { x: 0, y: -2 },
+                    width: 9,
+                    height: 2,
+                    data: &[1, 2, 3, 4]
+                },
+                RasterGlyph {
+                    render_pos: Point { x: 19, y: 20 },
+                    glyph_origin: Point { x: 1, y: -1 },
+                    width: 3,
+                    height: 1,
+                    data: &[0xe0]
+                }
+            ]
+        );
+
+        // A4: width 3 → 2 bytes per row; A8: width 3 → 3 bytes per row.
+        for (flag, row) in [(StringFlags::RASTER_A4, 2), (StringFlags::RASTER_A8, 3)] {
+            let w = text_one_glyph(flag, row * 2);
+            let DisplayMessage::DrawText(t) = parse(DisplayMsg::DRAW_TEXT, w.as_slice()) else {
+                panic!()
+            };
+            assert_eq!(t.string.glyphs[0].data.len(), row * 2);
+            let w = text_one_glyph(flag, row * 2 - 1);
+            assert!(DisplayMessage::parse(DisplayMsg::DRAW_TEXT.0, w.as_slice()).is_err());
+        }
+
+        // No depth flag: glyphs are not present on the wire.
+        let w = text_one_glyph(StringFlags::RASTER_TOP_DOWN, 0);
+        let DisplayMessage::DrawText(t) = parse(DisplayMsg::DRAW_TEXT, w.as_slice()) else {
+            panic!()
+        };
+        assert!(t.string.glyphs.is_empty());
+        assert_eq!(t.string.bpp(), None);
+    }
+
+    #[test]
+    fn composite_with_transforms() {
+        let w = golden_composite();
+        let DisplayMessage::DrawComposite(c) = parse(DisplayMsg::DRAW_COMPOSITE, w.as_slice())
+        else {
+            panic!()
+        };
+        // base 21 + flags 4 + 2 ptrs 8 + 2 transforms 48 + origins 8 = 89.
+        assert_eq!(c.src_bitmap, Some(ImagePtr(89)));
+        assert_eq!(c.mask_bitmap, Some(ImagePtr(107)));
+        assert_eq!(
+            c.src_transform.unwrap().t,
+            [0x10000, 0x10001, 0x10002, 0x10003, 0x10004, 0x10005]
+        );
+        assert_eq!(c.mask_transform.unwrap().t[5], 0x20005);
+        assert_eq!(c.src_origin, Point16 { x: -1, y: 2 });
+        assert_eq!(c.mask_origin, Point16 { x: 3, y: -4 });
+        assert_eq!(c.op(), 3);
+        assert_eq!(c.src_filter(), 0);
+
+        // Only HAS_SRC_TRANSFORM: no mask pointer, one transform.
+        let mut w = Writer::new();
+        base(&mut w, None);
+        let flags = CompositeFlags::HAS_SRC_TRANSFORM
+            | CompositeFlags::SRC_FILTER1
+            | CompositeFlags::SRC_REPEAT0
+            | CompositeFlags::MASK_REPEAT1;
+        w.u32(flags.0);
+        w.u32(0);
+        transform_bytes(&mut w, 1);
+        w.i16(5).i16(6).i16(7).i16(8);
+        let DisplayMessage::DrawComposite(c) = parse(DisplayMsg::DRAW_COMPOSITE, w.as_slice())
+        else {
+            panic!()
+        };
+        assert_eq!(c.src_bitmap, None);
+        assert_eq!(c.mask_bitmap, None);
+        assert_eq!(c.src_transform.unwrap().t, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(c.mask_transform, None);
+        assert_eq!(c.src_origin, Point16 { x: 5, y: 6 });
+        assert_eq!(c.mask_origin, Point16 { x: 7, y: 8 });
+        assert_eq!(c.src_filter(), 2);
+        assert_eq!(c.src_repeat(), 1);
+        assert_eq!(c.mask_repeat(), 2);
+        assert_eq!(c.mask_filter(), 0);
+
+        // No flags at all: base + flags + src ptr + origins.
+        let mut w = Writer::new();
+        base(&mut w, None);
+        w.u32(0).u32(0).u32(0).u32(0);
+        let DisplayMessage::DrawComposite(c) = parse(DisplayMsg::DRAW_COMPOSITE, w.as_slice())
+        else {
+            panic!()
+        };
+        assert_eq!(c.src_transform, None);
+        assert_eq!(c.mask_origin, Point16::default());
+    }
+
+    fn assert_err(t: DisplayMsg, w: &Writer) {
+        assert!(
+            DisplayMessage::parse(t.0, w.as_slice()).is_err(),
+            "{t:?} should fail"
+        );
+    }
+
+    #[test]
+    fn bad_pointers_error() {
+        // Image pointer beyond the end (copy src ptr at 41).
+        for v in [10_000, u32::MAX] {
+            let mut w = golden_copy();
+            w.patch_u32(41, v);
+            assert_err(DisplayMsg::DRAW_COPY, &w);
+        }
+        // Mask bitmap pointer beyond the end (qmask ptr at 21+13+2+9 = 45).
+        let mut w = golden_fill();
+        w.patch_u32(45, 86);
+        assert_err(DisplayMsg::DRAW_FILL, &w);
+        // Pattern brush pointer NULL / beyond end (at 22).
+        for v in [0, 1000] {
+            let mut w = golden_fill();
+            w.patch_u32(22, v);
+            assert_err(DisplayMsg::DRAW_FILL, &w);
+        }
+        // Composite mask pointer beyond the end (at 29).
+        let mut w = golden_composite();
+        w.patch_u32(29, 0x7fff_ffff);
+        assert_err(DisplayMsg::DRAW_COMPOSITE, &w);
+
+        // Stroke: NULL path, path beyond end, style beyond end, style too short.
+        let len = golden_stroke().len() as u32;
+        for (at, v) in [(21, 0), (21, len + 1), (27, len + 1), (27, len - 4)] {
+            let mut w = golden_stroke();
+            w.patch_u32(at, v);
+            assert_err(DisplayMsg::DRAW_STROKE, &w);
+        }
+        // NULL style pointer: styled but no dashes.
+        let mut w = golden_stroke();
+        w.patch_u32(27, 0);
+        let DisplayMessage::DrawStroke(s) = parse(DisplayMsg::DRAW_STROKE, w.as_slice()) else {
+            panic!()
+        };
+        assert!(s.attr.style.is_empty());
+        // Path segment count / point count lies (path at 21+4+6+5+4 = 40).
+        let mut w = golden_stroke();
+        w.patch_u32(40, u32::MAX);
+        assert_err(DisplayMsg::DRAW_STROKE, &w);
+        let mut w = golden_stroke();
+        w.patch_u32(45, 0x1000_0000);
+        assert_err(DisplayMsg::DRAW_STROKE, &w);
+
+        // Text: NULL string, string beyond end.
+        for v in [0, 10_000] {
+            let mut w = golden_text();
+            w.patch_u32(21, v);
+            assert_err(DisplayMsg::DRAW_TEXT, &w);
+        }
+        // Glyph count lies (string at 21+4+16+5+1+4 = 51).
+        let mut b = golden_text().into_vec();
+        b[51] = 0xff;
+        b[52] = 0xff;
+        assert!(DisplayMessage::parse(DisplayMsg::DRAW_TEXT.0, &b).is_err());
+        // Glyph raster larger than the message (width/height at 51+3+16).
+        let mut w = golden_text();
+        w.patch_u32(51 + 3 + 16, 0xffff_ffff);
+        assert_err(DisplayMsg::DRAW_TEXT, &w);
+    }
+
+    #[test]
+    fn lying_counts_error() {
+        let mut w = Writer::new();
+        w.u16(u16::MAX).u8(1).u64(1);
+        assert_err(DisplayMsg::INVAL_LIST, &w);
+        let mut w = Writer::new();
+        w.u8(200).u8(0).u8(0);
+        assert_err(DisplayMsg::INVAL_ALL_PIXMAPS, &w);
+        let mut w = Writer::new();
+        w.u16(3).u16(4).bytes(&[0; 28 * 2]);
+        assert_err(DisplayMsg::MONITORS_CONFIG, &w);
+        let mut w = Writer::new();
+        w.u32(7).u8(1).u32(u32::MAX);
+        assert_err(DisplayMsg::STREAM_CLIP, &w);
+        let mut w = Writer::new();
+        w.u32(7).u8(2);
+        assert_err(DisplayMsg::STREAM_CLIP, &w);
+        let mut w = Writer::new();
+        w.u32(0).u32(0).u32(0).u32(0).u8(255).u64(0);
+        assert_err(DisplayMsg::GL_SCANOUT2_UNIX, &w);
+    }
+
+    #[test]
+    fn truncation_errors() {
+        for g in goldens() {
+            for n in 0..g.body.len() {
+                let res = DisplayMessage::parse(g.t.0, &g.body[..n]);
+                if g.strict {
+                    assert!(res.is_err(), "{:?} truncated to {n} parsed", g.t);
+                }
+            }
+        }
+        // Image-bearing ops fail as soon as the fixed part is cut.
+        let w = golden_copy();
+        for n in 0..77 {
+            assert!(DisplayMessage::parse(DisplayMsg::DRAW_COPY.0, &w.as_slice()[..n]).is_err());
+        }
+        // Pointer-bearing ops fail once the pointed-to data is cut.
+        let w = golden_stroke();
+        for n in 0..w.len() {
+            assert!(DisplayMessage::parse(DisplayMsg::DRAW_STROKE.0, &w.as_slice()[..n]).is_err());
+        }
+        let w = golden_text();
+        for n in 0..w.len() {
+            assert!(DisplayMessage::parse(DisplayMsg::DRAW_TEXT.0, &w.as_slice()[..n]).is_err());
+        }
+    }
+
+    /// Deterministic xorshift64* PRNG.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    #[test]
+    fn randomized_mutation_never_panics() {
+        let gs = goldens();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut ok = 0usize;
+        for _ in 0..40_000 {
+            let g = &gs[rng.below(gs.len())];
+            let mut b = g.body.clone();
+            for _ in 0..1 + rng.below(4) {
+                match rng.below(6) {
+                    0 if !b.is_empty() => {
+                        let i = rng.below(b.len());
+                        b[i] = rng.next() as u8;
+                    }
+                    1 if b.len() >= 4 => {
+                        // Overwrite a u32 with an "interesting" value.
+                        let i = rng.below(b.len() - 3);
+                        let len = b.len() as u32;
+                        let v =
+                            [0, 1, len - 1, len, len + 1, u32::MAX, 0x8000_0000, 255][rng.below(8)];
+                        b[i..i + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                    2 => {
+                        let n = rng.below(b.len() + 1);
+                        b.truncate(n);
+                    }
+                    3 => {
+                        for _ in 0..rng.below(32) {
+                            b.push(rng.next() as u8);
+                        }
+                    }
+                    4 if !b.is_empty() => {
+                        let i = rng.below(b.len());
+                        b[i] ^= 1 << rng.below(8);
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(Some(m)) = DisplayMessage::parse(g.t.0, &b) {
+                assert_eq!(m.msg_type(), g.t);
+                ok += 1;
+            }
+        }
+        assert!(ok > 1000, "mutations should still often parse ({ok})");
+
+        // Pure noise over every id.
+        for _ in 0..20_000 {
+            let t = rng.below(400) as u16;
+            let n = rng.below(128);
+            let b: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+            let _ = DisplayMessage::parse(t, &b);
+        }
+    }
+
+    #[test]
+    fn builders_golden() {
+        let m = init(&DisplayInit {
+            pixmap_cache_id: 1,
+            pixmap_cache_size: 0x0102_0304_0506_0708,
+            glz_dictionary_id: 2,
+            glz_dictionary_window_size: -1,
+        });
+        assert_eq!(m.msg_type, 101);
+        assert_eq!(
+            m.data,
+            [1, 8, 7, 6, 5, 4, 3, 2, 1, 2, 0xff, 0xff, 0xff, 0xff]
+        );
+
+        let m = stream_report(&StreamReport {
+            stream_id: 1,
+            unique_id: 2,
+            start_frame_mm_time: 3,
+            end_frame_mm_time: 4,
+            num_frames: 5,
+            num_drops: 6,
+            last_frame_delay: -7,
+            audio_delay: 8,
+        });
+        assert_eq!(m.msg_type, 102);
+        assert_eq!(
+            m.data,
+            [
+                1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 0xf9, 0xff,
+                0xff, 0xff, 8, 0, 0, 0
+            ]
+        );
+        let u = StreamReport::unsupported(3, 4);
+        assert_eq!((u.num_frames, u.num_drops), (0, u32::MAX));
+
+        assert_eq!(
+            preferred_compression(ImageCompression::LZ4),
+            OutMessage {
+                msg_type: 103,
+                data: vec![7]
+            }
+        );
+        assert_eq!(gl_draw_done(), OutMessage::empty(104u16));
+        assert_eq!(
+            preferred_video_codec_type(&[VideoCodecType::H264, VideoCodecType::MJPEG]),
+            OutMessage {
+                msg_type: 105,
+                data: vec![2, 3, 1]
+            }
+        );
+        let many = vec![VideoCodecType::VP9; 300];
+        let m = preferred_video_codec_type(&many);
+        assert_eq!(m.data.len(), 256);
+        assert_eq!(m.data[0], 255);
+    }
+}
