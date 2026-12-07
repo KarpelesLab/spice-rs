@@ -99,7 +99,7 @@ src/
 - [x] Auth: `RsaPublicKey::from_spki_der` + `encrypt_oaep::<Sha1>` with an OS RNG. Truncate or reject a password longer than the OAEP limit (86 bytes). Read the 4-byte link result.
 - [x] Caps negotiation: common caps (MINI_HEADER, AUTH_SPICE, PROTOCOL_AUTH_SELECTION) and the per-channel intersection. Fix Go: it only ANDs channel caps and checks only word 0.
 - [x] Framing: full header (serial u64, type u16, size u32, sub_list u32) and mini header (type u16, size u32). Bounds-checked sub-message lists. Max message size limit (configurable, default 10 MiB as in Go). Outgoing serial counter.
-- [~] Common message handling in `conn` (sans-I/O `wire::msg::common::CommonState` done; wiring is phase 3): SET_ACK → ACK_SYNC + ack window; PING → PONG (echo id + timestamp, not the payload); NOTIFY → event; DISCONNECTING; WAIT_FOR_CHANNELS (honour or ignore with an event); MIGRATE* → event/unsupported
+- [x] Common message handling in `conn` (sans-I/O `wire::msg::common::CommonState` done; wiring is phase 3): SET_ACK → ACK_SYNC + ack window; PING → PONG (echo id + timestamp, not the payload); NOTIFY → event; DISCONNECTING; WAIT_FOR_CHANNELS (honour or ignore with an event); MIGRATE* → event/unsupported
 - [x] Tests: golden byte vectors for link mess/reply; a mock server over `TcpListener` on 127.0.0.1:0 with a real RSA-1024 key (purecrypto keygen in the test) doing the full handshake
 
 ## Phase 2 — image codecs (Go: `lz.go`, `quic/`, `bitmap.go`, `image.go`)
@@ -119,24 +119,24 @@ Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 
 ## Phase 3 — client runtime & main channel (Go: `client.go`, `ch-main.go`)
 
-- [ ] `Connector` trait + `TcpConnector`
-- [ ] `conn`: reader thread per channel, writer behind a `Mutex`, graceful close (shut down all channels when main drops)
-- [ ] Main: `MAIN_INIT` (session id, mouse modes, agent, tokens, mm_time), `ATTACH_CHANNELS`, `CHANNELS_LIST`, `MOUSE_MODE` (request client mode when available), `MULTI_MEDIA_TIME`, `NAME`, `UUID`, `AGENT_CONNECTED[_TOKENS]`, `AGENT_DISCONNECTED`, `AGENT_TOKEN`
-- [ ] Connect sub-channels **for every id** (Go skips display/cursor id > 0). Use the session id from MAIN_INIT in each link.
-- [ ] Media clock (`clock.rs`): `mm_time()` and `until(mm)` as in Go `MediaTime`/`MediaTill`
-- [ ] Integration test: mock server serving main + channel list
+- [x] `Connector` trait + `TcpConnector`
+- [x] `conn`: reader thread per channel, writer behind a `Mutex`, graceful close (shut down all channels when main drops)
+- [x] Main: `MAIN_INIT` (session id, mouse modes, agent, tokens, mm_time), `ATTACH_CHANNELS`, `CHANNELS_LIST`, `MOUSE_MODE` (request client mode when available), `MULTI_MEDIA_TIME`, `NAME`, `UUID`, `AGENT_CONNECTED[_TOKENS]`, `AGENT_DISCONNECTED`, `AGENT_TOKEN`
+- [x] Connect sub-channels **for every id** (Go skips display/cursor id > 0). Use the session id from MAIN_INIT in each link.
+- [x] Media clock (`clock.rs`): `mm_time()` and `until(mm)` as in Go `MediaTime`/`MediaTill`
+- [x] Integration test: mock server serving main + channel list
 
 ## Phase 4 — vdagent (Go: `ch-main.go` agent half)
 
-The sans-I/O state machines in `src/agent/` are done. What remains is wiring them to the main channel and the handler API.
+Done: the sans-I/O state machines in `src/agent/`, wired to the main channel (`client::main`) with the handler API.
 
 - [x] Agent message framing: `VDAgentMessage` header (protocol, type, opaque, size). Split outgoing messages into `VD_AGENT_MAX_DATA_SIZE` (2048) chunks. **Reassemble** incoming messages correctly (Go's reassembly is broken: it checks length before appending, and compares size against a length that includes the header).
 - [x] Tokens: client→agent tokens gate sending; return server tokens per *SPICE message* received, not per agent message
 - [x] `ANNOUNCE_CAPABILITIES` (send and parse, multi-word caps), `REPLY`
-- [~] Clipboard: GRAB / REQUEST / CLIPBOARD / RELEASE, with and without the `CLIPBOARD_SELECTION` cap, `CLIPBOARD_GRAB_SERIAL`, `MAX_CLIPBOARD`. Fix Go: `sendClipboard` writes the format where the selection byte belongs. API: a blocking `request_clipboard(sel, fmt, timeout)` plus handler callbacks.
+- [x] Clipboard: GRAB / REQUEST / CLIPBOARD / RELEASE, with and without the `CLIPBOARD_SELECTION` cap, `CLIPBOARD_GRAB_SERIAL`, `MAX_CLIPBOARD`. Fix Go: `sendClipboard` writes the format where the selection byte belongs. API: a blocking `request_clipboard(sel, fmt, timeout)` plus handler callbacks.
 - [x] `MONITORS_CONFIG` (multi-monitor, with position cap), `DISPLAY_CONFIG`
 - [x] **File transfer** via `VD_AGENT_FILE_XFER_START` (keyfile `[vdagent-file-xfer]` name/size) → `STATUS` (CAN_SEND_DATA / … / detailed errors) → `DATA` (id u32, **size u64**, data). It is cancellable and reports progress through `FileTransferHandler`. It takes a `Read` source, not just a path. This replaces Go's `ch-webdav.go`, which sent these messages on the wrong channel with a u32 size.
-- [~] `GRAPHICS_DEVICE_INFO`, `AUDIO_VOLUME_SYNC`, `CLIENT_DISCONNECTED` — parse and send to `on_event`
+- [x] `GRAPHICS_DEVICE_INFO`, `AUDIO_VOLUME_SYNC`, `CLIENT_DISCONNECTED` — parse and send to `on_event`
 
 ## Phase 5 — display channel & canvas (Go: `ch-display.go`)
 
