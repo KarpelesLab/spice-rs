@@ -751,11 +751,13 @@ fn decode_counted(data: &[u8]) -> Result<(Pixmap, usize)> {
         ImageType::RGBA => (4, &FAMILY_8BPC),
         t => return Err(Error::unsupported(format!("quic: image type {}", t.0))),
     };
-    // Every row starts with, and the first row consists of, Golomb codewords
-    // of at least one bit each, so neither dimension can exceed the number of
-    // input bits. This bounds the allocation by the input size.
+    // The first row is entirely Golomb codewords (at least one bit per pixel
+    // and channel) and every later row starts with one per channel, so
+    // `(width + height - 1) * channels` bits are needed at minimum. This
+    // bounds the allocation by the input size.
     let bits = (rd.total_words() as u64) * 32;
-    if u64::from(hdr.width) > bits || u64::from(hdr.height) > bits {
+    let min_bits = (u64::from(hdr.width) + u64::from(hdr.height) - 1) * channels as u64;
+    if min_bits > bits {
         return Err(truncated());
     }
     let mut out = Pixmap::new(hdr.width, hdr.height).ok_or_else(|| err("image too large"))?;
