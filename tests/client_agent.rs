@@ -504,3 +504,43 @@ fn closing_fails_pending_clipboard_request() {
     assert!(matches!(req.join().unwrap(), Err(Error::Closed)));
     assert!(client.wait_closed(Some(TIMEOUT)));
 }
+
+struct PanicClip;
+impl spice::handler::ClipboardHandler for PanicClip {
+    fn grabbed(&self, _: Sel, _: &[Fmt]) {
+        panic!("embedder bug (expected by the test)");
+    }
+}
+
+#[test]
+fn panicking_handler_closes_session() {
+    let rec = Recorder::new();
+    let srv = MockServer::new();
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(&mut main, &init(1, true), &[]);
+        main
+    });
+    let handlers = rec.handlers().with_clipboard(Arc::new(PanicClip));
+    let client = Client::connect(srv.connector(), PASSWORD, handlers).unwrap();
+    let mut main = script.join().unwrap();
+    let mut agent = FakeAgent::new(FakeAgent::linux_caps());
+    agent.recv_until(&mut main, |m| {
+        matches!(m, AgentMessage::AnnounceCapabilities { .. })
+    });
+    agent.announce(&mut main, false);
+    agent.send(
+        &mut main,
+        &AgentMessage::ClipboardGrab {
+            selection: Sel::CLIPBOARD,
+            serial: Some(0),
+            formats: vec![Fmt::UTF8_TEXT],
+        },
+    );
+    assert!(client.wait_closed(Some(TIMEOUT)));
+    assert_eq!(
+        client.close_reason().as_deref(),
+        Some("channel thread panicked")
+    );
+    main.expect_eof(TIMEOUT);
+}

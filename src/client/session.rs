@@ -335,6 +335,7 @@ impl Session {
     /// attempted yet, in parallel. Failures are reported as events.
     pub(crate) fn connect_channels(self: &Arc<Self>, list: &[ChannelId]) {
         let mut todo = Vec::new();
+        let mut skipped = Vec::new();
         {
             let mut g = self.lock();
             for c in list {
@@ -347,12 +348,16 @@ impl Session {
                 let ty = ChannelType(c.channel_type);
                 match self.specs.iter().find(|s| s.channel_type == ty) {
                     Some(spec) => todo.push((spec, c.id)),
-                    None => self.handlers.event(Event::ChannelSkipped {
+                    None => skipped.push(Event::ChannelSkipped {
                         channel: ty,
                         id: c.id,
                     }),
                 }
             }
+        }
+        // Outside the lock: handlers may call back into the client.
+        for e in skipped {
+            self.handlers.event(e);
         }
         thread::scope(|s| {
             for (spec, id) in todo {

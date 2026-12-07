@@ -250,11 +250,32 @@ pub(crate) fn start(
         sender: sender.clone(),
     };
     let name = format!("spice-{}-{}", sender.channel_type(), sender.id());
-    let res = session.spawn(name, move || reader_loop(ctx, reader, handler));
+    let res = session.spawn(name, move || {
+        let mut guard = PanicGuard(Some(ctx.clone()));
+        reader_loop(ctx, reader, handler);
+        guard.0 = None;
+    });
     if res.is_err() {
         sender.close();
     }
     res
+}
+
+/// Closes the channel if the reader thread unwinds (a panicking embedder
+/// callback), so the session still learns the channel is gone.
+struct PanicGuard(Option<ChannelCtx>);
+
+impl Drop for PanicGuard {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0.take() {
+            ctx.sender.close();
+            ctx.session.channel_closed(
+                ctx.channel_type(),
+                ctx.id(),
+                Some("channel thread panicked".into()),
+            );
+        }
+    }
 }
 
 fn reader_loop(
