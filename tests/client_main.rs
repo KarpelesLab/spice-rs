@@ -21,8 +21,8 @@ fn connect(srv: &MockServer, rec: &std::sync::Arc<Recorder>) -> (Client, ServerC
             &mut main,
             &init(0xabcd, false),
             &[
-                chan(ChannelType::DISPLAY, 0),
-                chan(ChannelType::DISPLAY, 1),
+                chan(ChannelType::SMARTCARD, 0),
+                chan(ChannelType::USBREDIR, 1),
                 chan(ChannelType::USBREDIR, 0),
             ],
         );
@@ -49,8 +49,8 @@ fn connect_init_and_channel_list() {
         main.send(&main_msg::name(b"my-vm"));
         main.send(&main_msg::uuid([7; 16]));
         main.send(&main_msg::channels_list(&[
-            chan(ChannelType::DISPLAY, 0),
             chan(ChannelType::SMARTCARD, 0),
+            chan(ChannelType::USBREDIR, 0),
         ]));
         main
     });
@@ -65,7 +65,7 @@ fn connect_init_and_channel_list() {
     assert_eq!(client.channels(), vec![(ChannelType::MAIN, 0)]);
     let ev = rec.events();
     assert!(ev.contains(&Event::ChannelSkipped {
-        channel: ChannelType::DISPLAY,
+        channel: ChannelType::USBREDIR,
         id: 0
     }));
     assert!(ev.contains(&Event::ChannelSkipped {

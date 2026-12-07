@@ -15,6 +15,7 @@ pub mod clock;
 pub(crate) mod conn;
 pub mod connector;
 pub(crate) mod cursor;
+pub(crate) mod display;
 pub(crate) mod inputs;
 mod jitter;
 pub(crate) mod main;
@@ -77,6 +78,7 @@ pub(crate) static CHANNELS: &[ChannelSpec] = &[
     cursor::SPEC,
     port::SPEC,
     port::WEBDAV_SPEC,
+    display::SPEC,
 ];
 
 /// A channel type and the predicate deciding whether to connect it.

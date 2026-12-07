@@ -118,7 +118,9 @@ pub trait DisplayHandler: Send + Sync {
         let _ = display;
     }
 
-    /// The display channel was reset (`RESET`): all surfaces are gone.
+    /// The display channel was reset (`RESET`): the primary surface was
+    /// cleared to black (and reported through
+    /// [`invalidate`](Self::invalidate)); wait for new content.
     fn reset(&self, display: u8) {
         let _ = display;
     }
@@ -136,9 +138,20 @@ pub trait DisplayHandler: Send + Sync {
         let _ = (display, stream);
     }
 
-    /// An encoded frame of a stream the client cannot decode itself.
+    /// Return `true` if the embedder decodes `codec` itself (VP8, VP9,
+    /// H.264, H.265). Only then is the codec advertised to the server, and
+    /// frames of such streams are passed to
+    /// [`stream_frame`](Self::stream_frame). MJPEG is always decoded by the
+    /// client. Called once per display channel, when it connects.
+    fn video_codec_supported(&self, codec: VideoCodecType) -> bool {
+        let _ = codec;
+        false
+    }
+
+    /// An encoded frame of a stream the client cannot decode itself (a
+    /// codec accepted by [`video_codec_supported`](Self::video_codec_supported)).
     /// Return `true` if the embedder handled it (it then draws it itself);
-    /// otherwise the frame is dropped.
+    /// otherwise the frame is counted as dropped.
     fn stream_frame(&self, display: u8, frame: &StreamFrame<'_>) -> bool {
         let _ = (display, frame);
         false

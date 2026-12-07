@@ -38,22 +38,25 @@ use purecrypto::bignum::BoxedUint;
 use purecrypto::hash::Sha1;
 use purecrypto::rng::OsRng;
 use purecrypto::rsa::BoxedRsaPrivateKey;
+use spice::Pixmap;
 use spice::agent::{
     AgentMessage, AgentReceiver, Caps as AgentCaps, ClipboardFormat, ClipboardSelection,
     FileXferError, MAX_DATA_SIZE,
 };
 use spice::client::TcpConnector;
+use spice::handler::StreamInfo;
 use spice::handler::{
     AgentHandler, AudioHandler, ClipboardHandler, CursorHandler, CursorImage, DisplayHandler,
     Event, EventHandler, FileTransferHandler, Handlers, PortHandler,
 };
+use spice::wire::consts::SurfaceFmt;
 use spice::wire::consts::{
     BaseMsg, BaseMsgc, ChannelType, CommonCap, MainMsgc, MouseMode, PortEvent,
 };
 use spice::wire::header::Framing;
 use spice::wire::msg::OutMessage;
 use spice::wire::msg::main::{self as main_msg, Init};
-use spice::wire::types::ChannelId;
+use spice::wire::types::{ChannelId, Head, Rect};
 use spice::wire::writer::Writer;
 
 /// Password the mock server expects by default.
@@ -660,6 +663,23 @@ pub enum Rec {
     WebdavPort(bool),
     /// Anything else (free-form, for channel-specific tests).
     Other(String),
+    /// Display surface created: display, surface, width, height, format,
+    /// primary.
+    SurfaceCreated(u8, u32, u32, u32, SurfaceFmt, bool),
+    /// Display surface destroyed: display, surface.
+    SurfaceDestroyed(u8, u32),
+    /// Display invalidate: display, surface, area.
+    Invalidate(u8, u32, Rect),
+    /// Display `MARK`.
+    Mark(u8),
+    /// Display `RESET`.
+    DisplayReset(u8),
+    /// Display monitors config: display, heads, max allowed.
+    Monitors(u8, Vec<Head>, u16),
+    /// Video stream created.
+    StreamCreated(u8, StreamInfo),
+    /// Video stream destroyed: display, stream.
+    StreamDestroyed(u8, u32),
 }
 
 /// A handler for every trait that records calls. Use [`handlers`](Self::handlers).
@@ -669,6 +689,9 @@ pub struct Recorder {
     cv: Condvar,
     /// What [`ClipboardHandler::request`] returns.
     pub clipboard_data: Mutex<Option<Vec<u8>>>,
+    /// Copy of each display surface as last passed to `invalidate`, keyed
+    /// by (display, surface).
+    pub surfaces: Mutex<HashMap<(u8, u32), Pixmap>>,
 }
 
 impl Recorder {
@@ -788,7 +811,46 @@ impl PortHandler for Recorder {
     }
 }
 
-impl DisplayHandler for Recorder {}
+impl DisplayHandler for Recorder {
+    fn surface_created(
+        &self,
+        display: u8,
+        surface_id: u32,
+        width: u32,
+        height: u32,
+        format: SurfaceFmt,
+        primary: bool,
+    ) {
+        self.push(Rec::SurfaceCreated(
+            display, surface_id, width, height, format, primary,
+        ));
+    }
+    fn surface_destroyed(&self, display: u8, surface_id: u32) {
+        self.push(Rec::SurfaceDestroyed(display, surface_id));
+    }
+    fn invalidate(&self, display: u8, surface_id: u32, pixels: &Pixmap, area: Rect) {
+        self.surfaces
+            .lock()
+            .unwrap()
+            .insert((display, surface_id), pixels.clone());
+        self.push(Rec::Invalidate(display, surface_id, area));
+    }
+    fn mark(&self, display: u8) {
+        self.push(Rec::Mark(display));
+    }
+    fn reset(&self, display: u8) {
+        self.push(Rec::DisplayReset(display));
+    }
+    fn monitors_config(&self, display: u8, heads: &[Head], max_allowed: u16) {
+        self.push(Rec::Monitors(display, heads.to_vec(), max_allowed));
+    }
+    fn stream_created(&self, display: u8, stream: &StreamInfo) {
+        self.push(Rec::StreamCreated(display, *stream));
+    }
+    fn stream_destroyed(&self, display: u8, stream_id: u32) {
+        self.push(Rec::StreamDestroyed(display, stream_id));
+    }
+}
 impl CursorHandler for Recorder {
     fn set_cursor(&self, cursor: &CursorImage) {
         self.push(Rec::CursorSet(cursor.clone()));
