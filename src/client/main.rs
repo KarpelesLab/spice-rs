@@ -161,7 +161,7 @@ impl MainShared {
                                 .data(sel, ClipboardFormat::NONE, Vec::new(), &caps)
                         }
                     };
-                    let res = msg.and_then(|m| st.push(&m));
+                    let res = msg.and_then(|m| st.push(&m)).and_then(|()| st.pump());
                     if let Err(e) = res {
                         st.deferred.push(Deferred::Event(Event::AgentError(format!(
                             "clipboard reply: {e}"

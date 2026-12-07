@@ -183,8 +183,18 @@ impl Client {
         handlers: Handlers,
         config: ClientConfig,
     ) -> Result<Client> {
+        Self::connect_inner(Box::new(connector), password, handlers, config, CHANNELS)
+    }
+
+    pub(crate) fn connect_inner(
+        connector: Box<dyn Connector>,
+        password: &str,
+        handlers: Handlers,
+        config: ClientConfig,
+        specs: &'static [ChannelSpec],
+    ) -> Result<Client> {
         let timeout = config.channel_list_timeout;
-        let session = Session::new(Box::new(connector), password.to_owned(), handlers, config);
+        let session = Session::new(connector, password.to_owned(), handlers, config, specs);
         let linked = conn::open(&session, ChannelType::MAIN, 0, main::main_caps())?;
         let main = MainShared::new(session.clone(), linked.sender.clone());
         let client = Client {
@@ -391,5 +401,222 @@ impl Client {
             s.join_finished();
         }
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The sub-channel plug-in path, with a test [`ChannelSpec`] against a
+    //! minimal in-process server. (The full mock server lives in
+    //! `tests/common`.)
+
+    use super::*;
+    use crate::wire::consts::{CommonCap, MainMsgc};
+    use crate::wire::header::Framing;
+    use crate::wire::msg::OutMessage;
+    use crate::wire::msg::main::{self as main_msg, Init};
+    use crate::wire::types::ChannelId;
+    use purecrypto::bignum::BoxedUint;
+    use purecrypto::hash::Sha1;
+    use purecrypto::rng::OsRng;
+    use purecrypto::rsa::BoxedRsaPrivateKey;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct Linked {
+        s: TcpStream,
+        framing: Framing,
+        connection_id: u32,
+        ty: u8,
+        channel_caps: u32,
+    }
+
+    impl Linked {
+        fn send(&mut self, t: u16, body: &[u8]) {
+            let b = self.framing.encode(1, t, body).unwrap();
+            self.s.write_all(&b).unwrap();
+        }
+        fn recv(&mut self) -> (u16, Vec<u8>) {
+            let f = self.framing.read_frame(&mut self.s).unwrap();
+            (f.header.msg_type, f.data)
+        }
+    }
+
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    fn serve_link(key: &BoxedRsaPrivateKey, mut s: TcpStream) -> Linked {
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut hdr = [0u8; 16];
+        s.read_exact(&mut hdr).unwrap();
+        let mut mess = vec![0u8; u32_at(&hdr, 12) as usize];
+        s.read_exact(&mut mess).unwrap();
+        let n_common = u32_at(&mess, 6) as usize;
+        let n_channel = u32_at(&mess, 10) as usize;
+        let off = u32_at(&mess, 14) as usize;
+        let channel_caps = if n_channel > 0 {
+            u32_at(&mess, off + 4 * n_common)
+        } else {
+            0
+        };
+        let mut body = 0u32.to_le_bytes().to_vec();
+        body.extend_from_slice(&key.public_key().to_spki_der());
+        let common = (1u32 << CommonCap::PROTOCOL_AUTH_SELECTION.0)
+            | (1 << CommonCap::AUTH_SPICE.0)
+            | (1 << CommonCap::MINI_HEADER.0);
+        for v in [1u32, 1, 178, common, u32::MAX] {
+            body.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut out = b"REDQ".to_vec();
+        for v in [2u32, 2, body.len() as u32] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&body);
+        s.write_all(&out).unwrap();
+        let mut mech = [0u8; 4];
+        s.read_exact(&mut mech).unwrap();
+        let mut ticket = [0u8; 128];
+        s.read_exact(&mut ticket).unwrap();
+        assert_eq!(key.decrypt_oaep::<Sha1>(&ticket, &[]).unwrap(), b"pw\0");
+        s.write_all(&[0; 4]).unwrap();
+        Linked {
+            s,
+            framing: Framing::new(true),
+            connection_id: u32_at(&mess, 0),
+            ty: mess[4],
+            channel_caps,
+        }
+    }
+
+    static CLOSED: Mutex<bool> = Mutex::new(false);
+
+    struct Echo(Arc<AtomicU32>);
+
+    impl ChannelHandler for Echo {
+        fn handle(&mut self, ctx: &ChannelCtx, msg_type: u16, data: &[u8]) -> Result<()> {
+            if msg_type != 150 {
+                ctx.unknown_message(msg_type, data);
+                return Ok(());
+            }
+            self.0.fetch_add(1, Ordering::SeqCst);
+            assert!(ctx.sender.has_cap(0u32));
+            ctx.sender.send(&OutMessage::new(151u16, data.to_vec()))
+        }
+        fn closed(&mut self, _ctx: &ChannelCtx) {
+            *CLOSED.lock().unwrap() = true;
+        }
+    }
+
+    static TEST_SPECS: &[ChannelSpec] = &[ChannelSpec {
+        channel_type: ChannelType::INPUTS,
+        caps: |_| Caps::from_bits([0u32]),
+        create: |ctx| {
+            ctx.sender.send(&OutMessage::new(101u16, b"hi".to_vec()))?;
+            let n = Arc::new(AtomicU32::new(0));
+            Ok(Created {
+                handler: Box::new(Echo(n.clone())),
+                state: Some(n),
+            })
+        },
+    }];
+
+    #[derive(Default)]
+    struct Events(Mutex<Vec<Event>>);
+    impl crate::handler::EventHandler for Events {
+        fn on_event(&self, e: Event) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+
+    fn wait(mut f: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn sub_channel_plugin() {
+        let key = BoxedRsaPrivateKey::generate(1024, BoxedUint::from_u64(65537), &mut OsRng, 12);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let mut main = serve_link(&key, listener.accept().unwrap().0);
+            assert_eq!((main.ty, main.connection_id), (1, 0));
+            let init = Init {
+                session_id: 77,
+                agent_tokens: 10,
+                ..Init::default()
+            };
+            let m = init.encode();
+            main.send(m.msg_type, &m.data);
+            while main.recv().0 != MainMsgc::ATTACH_CHANNELS.0 {}
+            let m = main_msg::channels_list(&[
+                ChannelId {
+                    channel_type: ChannelType::INPUTS.0,
+                    id: 0,
+                },
+                ChannelId {
+                    channel_type: ChannelType::CURSOR.0,
+                    id: 0,
+                },
+            ]);
+            main.send(m.msg_type, &m.data);
+            let inputs = serve_link(&key, listener.accept().unwrap().0);
+            (main, inputs)
+        });
+        let events = Arc::new(Events::default());
+        let client = Client::connect_inner(
+            Box::new(TcpConnector::new(addr)),
+            "pw",
+            Handlers::new().with_events(events.clone()),
+            ClientConfig::new(),
+            TEST_SPECS,
+        )
+        .unwrap();
+        let (mut main, mut inputs) = server.join().unwrap();
+
+        // The sub-link carries the session id and our channel caps.
+        assert_eq!(inputs.ty, ChannelType::INPUTS.0);
+        assert_eq!(inputs.connection_id, 77);
+        assert_eq!(inputs.channel_caps, 1);
+        assert_eq!(
+            client.channels(),
+            vec![(ChannelType::MAIN, 0), (ChannelType::INPUTS, 0)]
+        );
+        assert!(events.0.lock().unwrap().contains(&Event::ChannelSkipped {
+            channel: ChannelType::CURSOR,
+            id: 0
+        }));
+
+        // `create` may send; the handler gets messages and replies.
+        assert_eq!(inputs.recv(), (101, b"hi".to_vec()));
+        inputs.send(150, b"ping");
+        assert_eq!(inputs.recv(), (151, b"ping".to_vec()));
+        let state = client
+            .channel_state::<AtomicU32>(ChannelType::INPUTS, 0)
+            .unwrap();
+        assert_eq!(state.load(Ordering::SeqCst), 1);
+        assert!(client.channel_state::<u8>(ChannelType::INPUTS, 0).is_none());
+
+        // Losing a sub-channel keeps the session.
+        drop(inputs);
+        wait(|| *CLOSED.lock().unwrap());
+        wait(|| client.channels() == vec![(ChannelType::MAIN, 0)]);
+        assert!(!client.is_closed());
+        assert!(
+            client
+                .channel_state::<AtomicU32>(ChannelType::INPUTS, 0)
+                .is_none()
+        );
+
+        client.close();
+        let mut b = [0u8; 1];
+        assert_eq!(main.s.read(&mut b).unwrap(), 0);
+        assert!(client.wait_closed(Some(Duration::from_secs(1))));
     }
 }

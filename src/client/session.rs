@@ -8,11 +8,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::ChannelSpec;
 use super::ClientConfig;
 use super::clock::MediaClock;
 use super::conn::{self, ChannelCtx, ChannelSender};
 use super::connector::Connector;
-use super::{CHANNELS, ChannelSpec};
 use crate::handler::{Event, Handlers};
 use crate::wire::consts::{ChannelType, MouseMode};
 use crate::wire::types::ChannelId;
@@ -46,6 +46,9 @@ pub(crate) struct Session {
     pub(crate) config: ClientConfig,
     pub(crate) connector: Box<dyn Connector>,
     pub(crate) password: String,
+    /// Sub-channel implementations ([`CHANNELS`](super::CHANNELS) outside
+    /// tests).
+    pub(crate) specs: &'static [ChannelSpec],
     session_id: AtomicU32,
     mouse_mode: AtomicU32,
     supported_mouse_modes: AtomicU32,
@@ -73,6 +76,7 @@ impl Session {
         password: String,
         handlers: Handlers,
         config: ClientConfig,
+        specs: &'static [ChannelSpec],
     ) -> Arc<Self> {
         Arc::new(Session {
             handlers,
@@ -80,6 +84,7 @@ impl Session {
             config,
             connector,
             password,
+            specs,
             session_id: AtomicU32::new(0),
             mouse_mode: AtomicU32::new(MouseMode::SERVER.0),
             supported_mouse_modes: AtomicU32::new(MouseMode::SERVER.0),
@@ -340,7 +345,7 @@ impl Session {
                     continue;
                 }
                 let ty = ChannelType(c.channel_type);
-                match CHANNELS.iter().find(|s| s.channel_type == ty) {
+                match self.specs.iter().find(|s| s.channel_type == ty) {
                     Some(spec) => todo.push((spec, c.id)),
                     None => self.handlers.event(Event::ChannelSkipped {
                         channel: ty,
