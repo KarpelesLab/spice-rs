@@ -171,8 +171,14 @@ pub enum CommonAction<'a> {
 
 /// Per-channel state for the common messages: the ack window.
 ///
-/// Feed **every** received logical message to [`handle`](Self::handle);
-/// send the messages it pushes into `out`, in order.
+/// The ack window counts **frames** (data headers), not logical messages:
+/// spice-server counts every message it sends once, and a frame carrying a
+/// sub-message list (full header) or a `SPICE_MSG_LIST` (mini header) is
+/// one message to it. For each received frame, call
+/// [`frame_received`](Self::frame_received) once, then
+/// [`handle_message`](Self::handle_message) for each logical message it
+/// carries; [`handle`](Self::handle) does both for a single-message frame.
+/// Send the messages pushed into `out`, in order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CommonState {
     window: u32,
@@ -190,17 +196,9 @@ impl CommonState {
         self.window
     }
 
-    /// Processes one received message.
-    ///
-    /// Counts it toward the ack window (pushing an `ACK` when the window
-    /// fills), answers `SET_ACK` with `ACK_SYNC` and `PING` with `PONG`, and
-    /// reports the remaining common messages as events.
-    pub fn handle<'a>(
-        &mut self,
-        msg_type: u16,
-        data: &'a [u8],
-        out: &mut Vec<OutMessage>,
-    ) -> Result<CommonAction<'a>> {
+    /// Counts one received frame toward the ack window, pushing an `ACK`
+    /// when the window fills.
+    pub fn frame_received(&mut self, out: &mut Vec<OutMessage>) {
         if self.window > 0 {
             self.count += 1;
             if self.count >= self.window {
@@ -208,6 +206,30 @@ impl CommonState {
                 out.push(ack());
             }
         }
+    }
+
+    /// Processes a frame holding exactly one message:
+    /// [`frame_received`](Self::frame_received) then
+    /// [`handle_message`](Self::handle_message).
+    pub fn handle<'a>(
+        &mut self,
+        msg_type: u16,
+        data: &'a [u8],
+        out: &mut Vec<OutMessage>,
+    ) -> Result<CommonAction<'a>> {
+        self.frame_received(out);
+        self.handle_message(msg_type, data, out)
+    }
+
+    /// Processes one logical message (without counting it toward the ack
+    /// window): answers `SET_ACK` with `ACK_SYNC` and `PING` with `PONG`,
+    /// and reports the remaining common messages as events.
+    pub fn handle_message<'a>(
+        &mut self,
+        msg_type: u16,
+        data: &'a [u8],
+        out: &mut Vec<OutMessage>,
+    ) -> Result<CommonAction<'a>> {
         let Some(m) = BaseServerMsg::parse(msg_type, data)? else {
             return Ok(CommonAction::NotCommon);
         };
@@ -348,5 +370,23 @@ mod tests {
             st.handle(7, &notify, &mut out).unwrap(),
             CommonAction::Event(BaseServerMsg::Notify(_))
         ));
+    }
+
+    #[test]
+    fn ack_window_counts_frames() {
+        let mut st = CommonState::new();
+        let mut out = vec![];
+        let mut w = Writer::new();
+        w.u32(1).u32(2);
+        st.handle(3, &w.into_vec(), &mut out).unwrap();
+        out.clear();
+        // One frame of three sub-messages counts once.
+        st.frame_received(&mut out);
+        for _ in 0..3 {
+            st.handle_message(101, &[], &mut out).unwrap();
+        }
+        assert!(out.is_empty());
+        st.frame_received(&mut out);
+        assert_eq!(out, vec![ack()]);
     }
 }
