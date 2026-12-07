@@ -30,7 +30,6 @@ purecrypto = { version = "0.10.8", default-features = false, features = ["std", 
 oxideav-mjpeg = { version = "0.1.16", default-features = false }
 # LZ4 (SPICE_IMAGE_TYPE_LZ4) and zlib (ZLIB_GLZ_RGB) decompression.
 compcol = { version = "0.8.1", default-features = false, features = ["lz4", "zlib", "alloc"] }
-# Opus decode (playback) and encode (record), behind the `opus` feature.
-# Has no feature to drop oxideav-core, which pulls in bytemuck, serde_json
-# and thiserror.
-oxideav-opus = { version = "0.0.16", optional = true }
+# Opus decode (playback) and encode (record), behind the `opus` feature
+# (pure Rust; default features off to skip oxideav-core).
+oxideav-opus = { version = "0.0.17", optional = true, default-features = false }
