@@ -14,8 +14,12 @@
 
 pub mod agent;
 pub mod canvas;
+pub mod client;
 pub mod codec;
+pub mod cursor;
 pub mod error;
+pub mod handler;
+pub mod image;
 pub mod pixmap;
 pub mod wire;
 

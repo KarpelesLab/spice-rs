@@ -10,6 +10,13 @@
 //! servers may append fields.
 
 pub mod common;
+pub mod cursor;
+pub mod display;
+pub mod inputs;
+pub mod main;
+pub mod playback;
+pub mod port;
+pub mod record;
 
 /// An outgoing message: type id plus serialized body, ready for
 /// [`Framing::encode`](super::header::Framing::encode).
