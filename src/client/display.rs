@@ -15,7 +15,7 @@
 //! - Images are always decoded, even when the command ends up fully clipped
 //!   or fails later, so the image cache and GLZ window stay in sync with the
 //!   server.
-//! - A draw command that cannot be executed (`STROKE`, `TEXT`, an
+//! - A draw command that cannot be executed (vector-glyph `TEXT`, an
 //!   unsupported `COMPOSITE` operator, a corrupt image, ...) is reported as
 //!   [`Event::MessageError`] and skipped; the channel keeps going.
 //! - `32_xRGB` surfaces keep the raw alpha byte the draw commands produce
@@ -1220,13 +1220,42 @@ fn draw_op(
             surf.copy_bits(&bbox, &clip, c.src_pos.into())?
         }
         DisplayMessage::DrawStroke(s) => {
-            decode_brush(dec, canvas, body, &s.brush)?;
-            return Err(Error::unsupported("draw_stroke"));
+            let pattern = decode_brush(dec, canvas, body, &s.brush)?;
+            let path: Vec<canvas::PathSegment> = s.path.iter().map(Into::into).collect();
+            let surf = canvas.get_mut(sid).ok_or_else(|| no_surface(sid))?;
+            surf.stroke(
+                &bbox,
+                &clip,
+                &canvas::Stroke {
+                    path: &path,
+                    line_flags: s.attr.flags.into(),
+                    style: &s.attr.style,
+                    brush: Brush::from_wire(&s.brush, pattern.as_deref())?,
+                    fore_mode: s.fore_mode.into(),
+                    back_mode: s.back_mode.into(),
+                },
+            )?
         }
         DisplayMessage::DrawText(t) => {
-            decode_brush(dec, canvas, body, &t.fore_brush)?;
-            decode_brush(dec, canvas, body, &t.back_brush)?;
-            return Err(Error::unsupported("draw_text"));
+            let fore = decode_brush(dec, canvas, body, &t.fore_brush)?;
+            let back = decode_brush(dec, canvas, body, &t.back_brush)?;
+            let glyphs: Vec<canvas::Glyph<'_>> = t.string.glyphs.iter().map(Into::into).collect();
+            let (bpp, top_down) = canvas::string_format(&t.string);
+            let surf = canvas.get_mut(sid).ok_or_else(|| no_surface(sid))?;
+            surf.text(
+                &bbox,
+                &clip,
+                &canvas::Text {
+                    glyphs: &glyphs,
+                    bpp,
+                    top_down,
+                    back_area: t.back_area.into(),
+                    fore_brush: Brush::from_wire(&t.fore_brush, fore.as_deref())?,
+                    back_brush: Brush::from_wire(&t.back_brush, back.as_deref())?,
+                    fore_mode: t.fore_mode.into(),
+                    back_mode: t.back_mode.into(),
+                },
+            )?
         }
         _ => return Ok(None),
     };

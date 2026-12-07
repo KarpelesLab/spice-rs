@@ -115,6 +115,50 @@ fn copy(surface: u32, bbox: Rect, src_area: Rect, img: &Img<'_>) -> Vec<u8> {
     w.into_vec()
 }
 
+/// DRAW_STROKE of a closed polygon (pixel corners), solid colour, OP_PUT.
+fn stroke_closed(surface: u32, bbox: Rect, corners: &[(i32, i32)], color: u32) -> Vec<u8> {
+    let mut w = Writer::new();
+    put_base(&mut w, surface, bbox, &[]);
+    let at = w.len();
+    w.u32(0); // path pointer
+    w.u8(0); // line flags: solid
+    w.u8(1).u32(color); // brush
+    w.u16(1 << 3).u16(0); // fore OP_PUT, back
+    let pos = w.len() as u32;
+    w.u32(1).u8(1 | 2 | 8).u32(corners.len() as u32); // BEGIN | END | CLOSE
+    for &(x, y) in corners {
+        w.i32(x * 16).i32(y * 16);
+    }
+    w.patch_u32(at, pos);
+    w.into_vec()
+}
+
+/// DRAW_TEXT of one A1 glyph (rows bottom-up) over a solid back area.
+fn text_a1(
+    surface: u32,
+    bbox: Rect,
+    back: (Rect, u32),
+    fore: u32,
+    pos: (i32, i32),
+    (width, rows): (u16, &[u8]),
+) -> Vec<u8> {
+    let mut w = Writer::new();
+    put_base(&mut w, surface, bbox, &[]);
+    let at = w.len();
+    w.u32(0); // string pointer
+    put_rect(&mut w, back.0);
+    w.u8(1).u32(fore).u8(1).u32(back.1);
+    w.u16(1 << 3).u16(1 << 3);
+    let p = w.len() as u32;
+    w.u16(1).u8(1); // one glyph, RASTER_A1
+    w.i32(pos.0).i32(pos.1).i32(0).i32(0);
+    w.u16(width)
+        .u16((rows.len() / usize::from(width).div_ceil(8)) as u16);
+    w.bytes(rows);
+    w.patch_u32(at, p);
+    w.into_vec()
+}
+
 fn copy_bits(surface: u32, bbox: Rect, src: (i32, i32)) -> Vec<u8> {
     let mut w = Writer::new();
     put_base(&mut w, surface, bbox, &[]);
@@ -559,6 +603,72 @@ fn surfaces_and_draw_sequence() {
     disp.send_raw(DisplayMsg::RESET.0, &[]);
     rec.wait_for(|r| *r == Rec::DisplayReset(0));
     Model::new().check(&client.display_surface(0, 0).unwrap());
+    client.close();
+}
+
+#[test]
+fn stroke_and_text() {
+    let rec = Recorder::new();
+    let (client, _main, mut disp) = connect(&rec);
+    let mut model = Model::new();
+    primary(&mut disp);
+
+    // A closed rectangle outline: every edge drawn, corners included.
+    disp.send_raw(
+        DisplayMsg::DRAW_STROKE.0,
+        &stroke_closed(
+            0,
+            rect(0, 0, W as i32, H as i32),
+            &[(10, 10), (20, 10), (20, 15), (10, 15)],
+            0x00ff_0000,
+        ),
+    );
+    for r in [
+        rect(10, 10, 21, 11),
+        rect(20, 10, 21, 16),
+        rect(10, 15, 21, 16),
+        rect(10, 10, 11, 16),
+    ] {
+        model.fill(r, 0xff_0000);
+    }
+
+    // Back area, then an 8×2 A1 glyph: bottom row full, top row ends only.
+    disp.send_raw(
+        DisplayMsg::DRAW_TEXT.0,
+        &text_a1(
+            0,
+            rect(0, 0, W as i32, H as i32),
+            (rect(38, 38, 50, 44), 0x0000_00ff),
+            0x00ff_ff00,
+            (40, 40),
+            (8, &[0xff, 0x81]),
+        ),
+    );
+    model.fill(rect(38, 38, 50, 44), 0x0000_00ff);
+    model.fill(rect(40, 40, 41, 41), 0xff_ff00);
+    model.fill(rect(47, 40, 48, 41), 0xff_ff00);
+    model.fill(rect(40, 41, 48, 42), 0xff_ff00);
+
+    sync(&mut disp, &rec);
+    assert!(
+        message_errors(&rec).is_empty(),
+        "{:?}",
+        message_errors(&rec)
+    );
+    assert_eq!(
+        invalidates(&rec),
+        vec![rect(10, 10, 21, 16), rect(38, 38, 50, 44)]
+    );
+    model.check(&client.display_surface(0, 0).unwrap());
+
+    // A malformed path is reported and drawn nothing; the channel goes on.
+    let mut bad = stroke_closed(0, rect(0, 0, 8, 8), &[(1, 1), (5, 5)], 0xffffff);
+    let flags_at = bad.len() - 2 * 8 - 4 - 1;
+    bad[flags_at] = 16; // BEZIER without a start point
+    disp.send_raw(DisplayMsg::DRAW_STROKE.0, &bad);
+    sync(&mut disp, &rec);
+    assert_eq!(message_errors(&rec).len(), 1);
+    model.check(&client.display_surface(0, 0).unwrap());
     client.close();
 }
 
