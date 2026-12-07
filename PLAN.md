@@ -112,10 +112,10 @@ Pure functions. Each gets unit tests and later a fuzz target. Output is BGRA.
 - [x] ZLIB_GLZ: zlib inflate via `compcol` feeding GLZ
 - [x] LZ4 (`SPICE_IMAGE_TYPE_LZ4`): `compcol` LZ4 with SPICE's framing
 - [x] JPEG: `oxideav-mjpeg` (no default features) → BGRA. Also used for MJPEG streams.
-- [ ] JPEG_ALPHA: JPEG + LZ XXXA alpha plane, plus top-down flag
+- [x] JPEG_ALPHA: JPEG + LZ XXXA alpha plane, plus top-down flag
 - [x] Bitmap: 1BIT_LE/BE, 4BIT_LE/BE, 8BIT (palette, inline or from cache), 16BIT (555), 24BIT, 32BIT (BGRX — Go wrongly treats it as RGBA), RGBA, 8BIT_A; bottom-up vs TOP_DOWN
-- [~] (`codec::bitmap::Palette` done; cache in image dispatch) Palette: inline palettes, `PAL_CACHE_ME` / `PAL_FROM_CACHE`, `INVAL_PALETTE` / `INVAL_ALL_PALETTES`
-- [ ] Image descriptor dispatch, plus `ImageCache` honouring `CACHE_ME`, `FROM_CACHE`, `FROM_CACHE_LOSSLESS`, `CACHE_REPLACE_ME`, `INVAL_LIST`, `INVAL_ALL_PIXMAPS`, and `SURFACE` images (draw from another surface)
+- [x] Palette: inline palettes, `PAL_CACHE_ME` / `PAL_FROM_CACHE`, `INVAL_PALETTE` / `INVAL_ALL_PALETTES`
+- [x] Image descriptor dispatch, plus `ImageCache` honouring `CACHE_ME`, `FROM_CACHE`, `FROM_CACHE_LOSSLESS`, `CACHE_REPLACE_ME`, `INVAL_LIST`, `INVAL_ALL_PIXMAPS`, and `SURFACE` images (draw from another surface)
 
 ## Phase 3 — client runtime & main channel (Go: `client.go`, `ch-main.go`)
 
@@ -140,6 +140,8 @@ The sans-I/O state machines in `src/agent/` are done. What remains is wiring the
 
 ## Phase 5 — display channel & canvas (Go: `ch-display.go`)
 
+Done: `canvas/` (surfaces, clip, every draw op except STROKE/TEXT; COMPOSITE without SATURATE, disjoint/conjoint ops or blend modes), `wire::msg::display` (all messages), and `image/`. Remaining: the channel itself wiring these together.
+
 - [ ] `DISPLAY_INIT` (cache size, glz window), `PREFERRED_COMPRESSION`, `PREFERRED_VIDEO_CODEC_TYPE`; advertise only caps we implement
 - [ ] Surfaces: `SURFACE_CREATE` / `SURFACE_DESTROY` for all ids and formats (32_xRGB, 32_ARGB, 16_555, 16_565, 8_A, 1_A). `MODE`, `RESET`, `MARK`.
 - [ ] Clip (none/rects), applied to every op
@@ -151,12 +153,14 @@ The sans-I/O state machines in `src/agent/` are done. What remains is wiring the
 
 ## Phase 6 — inputs & cursor (Go: `ch-inputs.go`, `ch-cursor.go`)
 
+Done: `wire::msg::{inputs,cursor}`, scancode helpers, and `cursor.rs` (all shape types plus the cache). Remaining: the channel runtime.
+
 - [ ] Inputs: KEY_DOWN/UP (PC XT scancodes, with helpers for extended `E0` keys), KEY_SCANCODE cap, KEY_MODIFIERS both ways (LED state to handler), MOUSE_POSITION (client mode), MOUSE_MOTION (server mode, relative), PRESS/RELEASE with the full button mask (left/middle/right/up/down/side/extra), MOTION_ACK flow control (`SPICE_INPUT_MOTION_ACK_BUNCH`)
 - [ ] Cursor: INIT / SET / MOVE / HIDE / RESET / TRAIL / INVAL_ONE / INVAL_ALL; cursor cache; types ALPHA, MONO (AND/XOR masks), COLOR4/8/16/24/32; hotspot. Handler gets `CursorImage { w, h, hot_x, hot_y, bgra }` or hidden/position updates.
 
 ## Phase 7 — audio (Go: `ch-playback.go`, `ch-record.go`, `timebuffer.go`)
 
-No audio device and no codec dependency.
+No audio device. Opus is passed through because `oxideav-opus` is still a scaffold on crates.io. Done: `wire::msg::{playback,record,port}`. Remaining: the channel runtime.
 
 - [ ] Playback: MODE, START (channels, S16, freq, time), DATA, STOP, VOLUME, MUTE, LATENCY → `AudioHandler`. Raw mode gives `&[i16]` interleaved. Opus mode gives the Opus packet plus the stream params. Advertise the OPUS cap only if the embedder says it can decode, so the default handler always gets PCM.
 - [ ] Record: START → embedder-provided `AudioSource` (pull model). Send MODE, START_MARK, DATA with mm_time. Raw PCM by default, Opus if the source supplies encoded packets.
