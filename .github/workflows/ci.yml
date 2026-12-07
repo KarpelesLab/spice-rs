@@ -47,6 +47,12 @@ jobs:
       - name: Test (all features)
         run: cargo test --all-features
 
+      - name: Clippy and test (no default features)
+        if: runner.os == 'Linux' # feature gating is platform-independent
+        run: |
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo test --no-default-features
+
   msrv:
     name: MSRV (Rust 1.95)
     runs-on: ubuntu-latest
