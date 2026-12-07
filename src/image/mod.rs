@@ -314,9 +314,9 @@ impl ImageDecoder {
             }
             ImagePayload::GlzRgb(data) => self.glz.decode(data)?,
             ImagePayload::ZlibGlzRgb(data) => self.glz.decode_zlib_glz(data)?,
-            ImagePayload::Jpeg(data) => check_dims(&d, jpeg::decode(data)?)?,
+            ImagePayload::Jpeg(data) => decode_jpeg(&d, data)?,
             ImagePayload::JpegAlpha(j) => {
-                let mut p = check_dims(&d, jpeg::decode(j.jpeg)?)?;
+                let mut p = decode_jpeg(&d, j.jpeg)?;
                 let hdr = lz::header(j.alpha)?;
                 if hdr.top_down != j.flags.contains(JpegAlphaFlags::TOP_DOWN) {
                     return Err(Error::codec("jpeg_alpha: alpha plane orientation mismatch"));
@@ -369,6 +369,21 @@ impl ImageDecoder {
 
 /// Rejects a decoded image whose size differs from its descriptor, as
 /// `canvas_base.c` does for QUIC, LZ and JPEG.
+/// Decodes a JPEG payload, checking its frame size against the descriptor
+/// from the headers first: JPEG decode time is linear in the declared frame
+/// size (up to [`Pixmap::MAX_PIXELS`]) whatever the stream length, so a
+/// mismatching frame must be rejected before any of that work is done.
+fn decode_jpeg(d: &ImageDescriptor, data: &[u8]) -> Result<Pixmap> {
+    let (w, h) = jpeg::decode_header(data)?;
+    if (w, h) != (d.width, d.height) {
+        return Err(Error::codec(format!(
+            "jpeg is {w}x{h}, descriptor says {}x{}",
+            d.width, d.height
+        )));
+    }
+    check_dims(d, jpeg::decode(data)?)
+}
+
 fn check_dims(d: &ImageDescriptor, p: Pixmap) -> Result<Pixmap> {
     if (p.width, p.height) != (d.width, d.height) {
         return Err(Error::codec(format!(

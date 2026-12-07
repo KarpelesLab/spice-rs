@@ -445,6 +445,40 @@ fn lz4_payload() {
     assert!(dec(&mut d, &body, &NoSurfaces).is_err());
 }
 
+/// A JPEG frame whose size disagrees with the descriptor is rejected from
+/// its headers, before the (frame-size-linear) decode: here a 17x9 stream
+/// patched to declare 65000x4000 against a 17x9 descriptor.
+#[test]
+fn jpeg_frame_size_checked_before_decoding() {
+    let mut jpg = fixture("jpeg/odd17x9.jpg");
+    let sof = jpg
+        .windows(2)
+        .position(|w| w[0] == 0xff && (0xc0..=0xc2).contains(&w[1]))
+        .unwrap();
+    // SOFn: marker, length (2), precision (1), height (2), width (2).
+    jpg[sof + 5..sof + 7].copy_from_slice(&4000u16.to_be_bytes());
+    jpg[sof + 7..sof + 9].copy_from_slice(&65000u16.to_be_bytes());
+    assert_eq!(jpeg::decode_header(&jpg).unwrap(), (65000, 4000));
+
+    let start = std::time::Instant::now();
+    let mut d = decoder();
+    let body = binary_msg(21, ImageType::JPEG, ImageFlags::CACHE_ME, 17, 9, &jpg);
+    let pre_checked = |r: Result<DecodedImage<'_>>| {
+        let Err(e) = r else { panic!("must fail") };
+        let e = e.to_string();
+        assert!(e.contains("jpeg is 65000x4000"), "{e}");
+    };
+    pre_checked(dec(&mut d, &body, &NoSurfaces));
+    let alpha = xxxa_stream(17, 9, true, &[0x80; 17 * 9]);
+    let mut body = jpeg_alpha_msg(ImageFlags::EMPTY, JpegAlphaFlags::TOP_DOWN, &jpg, &alpha);
+    // jpeg_alpha_msg takes the size from the (patched) JPEG; restore 17x9.
+    let at = OFF as usize + 10;
+    body[at..at + 8].copy_from_slice(&[17, 0, 0, 0, 9, 0, 0, 0]);
+    pre_checked(dec(&mut d, &body, &NoSurfaces));
+    assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    assert!(d.image_cache().is_empty());
+}
+
 #[test]
 fn jpeg_is_lossy_and_cache_replace() {
     let jpg = fixture("jpeg/odd17x9.jpg");
