@@ -13,11 +13,16 @@
 //! `Caps::client_default().intersection(&agent_caps)`.
 
 mod clipboard;
+mod file_xfer;
 mod message;
 mod stream;
 mod types;
 
 pub use clipboard::{ClipboardEvent, ClipboardState, RequestId};
+pub use file_xfer::{
+    FILE_XFER_CHUNK_SIZE, FileXferError, FileXferEvent, FileXferManager, file_xfer_keyfile,
+    parse_file_xfer_keyfile,
+};
 pub use message::{
     AgentHeader, AgentMessage, DeviceDisplayInfo, FileXferDetail, MonConfig, MonitorMm,
     MonitorsConfig,
