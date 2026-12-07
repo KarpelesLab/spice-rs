@@ -15,15 +15,17 @@ pub struct Pixmap {
 }
 
 impl Pixmap {
-    /// Largest pixel count any decoder or surface may allocate (256 Mpx). Guards
-    /// against server-supplied dimensions forcing huge allocations.
+    /// Largest pixel count any decoder or surface may allocate (256 Mpx), and
+    /// largest width or height. Guards against server-supplied dimensions
+    /// forcing huge allocations, or (for zero-area images such as `0 x 2^31`)
+    /// huge row loops without any allocation to bound them.
     pub const MAX_PIXELS: u64 = 1 << 28;
 
-    /// Allocates a zeroed (transparent black) pixmap, or `None` when the size is
-    /// zero-overflowing or exceeds [`Self::MAX_PIXELS`].
+    /// Allocates a zeroed (transparent black) pixmap, or `None` when the pixel
+    /// count, the width or the height exceeds [`Self::MAX_PIXELS`].
     pub fn new(width: u32, height: u32) -> Option<Self> {
         let px = u64::from(width) * u64::from(height);
-        if px > Self::MAX_PIXELS {
+        if px.max(width.into()).max(height.into()) > Self::MAX_PIXELS {
             return None;
         }
         let stride = (width as usize).checked_mul(4)?;
@@ -87,6 +89,11 @@ mod tests {
     #[test]
     fn alloc_limits() {
         assert!(Pixmap::new(u32::MAX, u32::MAX).is_none());
+        // Zero-area but absurdly tall/wide: rejected too, so decoders cannot
+        // be made to loop over billions of empty rows (fuzz regression).
+        assert!(Pixmap::new(0, 0x2700_0000).is_none());
+        assert!(Pixmap::new(0x2700_0000, 0).is_none());
+        assert!(Pixmap::new(0, 1 << 28).is_some());
         let p = Pixmap::new_opaque(2, 2).unwrap();
         assert_eq!(p.data, [0, 0, 0, 255].repeat(4));
         assert_eq!(p.to_rgba(), [0, 0, 0, 255].repeat(4));
