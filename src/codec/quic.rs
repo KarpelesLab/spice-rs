@@ -12,7 +12,7 @@
 //! modelled alpha channel) and [`ImageType::GRAY`] (replicated into B, G and R).
 //!
 //! Decoding never panics: truncated or corrupt input yields
-//! [`Error::Codec`](crate::Error::Codec).
+//! [`Error::Codec`].
 
 use crate::{Error, Pixmap, Result};
 
