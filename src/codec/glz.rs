@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::codec::inflate::zlib_decompress;
+use crate::codec::lz::ImageType;
 use crate::{Error, Pixmap, Result};
 
 /// ASCII `"LZ  "` read big-endian.
@@ -59,19 +60,6 @@ const LZ_MAGIC: u32 = 0x2020_5a4c;
 const LZ_VERSION_MAJOR: u32 = 1;
 /// Literal-run / match control boundary.
 const MAX_COPY: usize = 32;
-
-/// `LzImageType` values that GLZ can carry.
-mod lz_type {
-    pub const PLT1_LE: u8 = 1;
-    pub const PLT1_BE: u8 = 2;
-    pub const PLT4_LE: u8 = 3;
-    pub const PLT4_BE: u8 = 4;
-    pub const PLT8: u8 = 5;
-    pub const RGB16: u8 = 6;
-    pub const RGB24: u8 = 7;
-    pub const RGB32: u8 = 8;
-    pub const RGBA: u8 = 9;
-}
 
 /// How an image is kept in the window, which fixes the unit of offsets.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -208,11 +196,11 @@ impl GlzDictionary {
         let mut cur = vec![0u8; units * unit];
         let images = &self.images;
         match hdr.image_type {
-            lz_type::RGB16 => decode_pass(&mut rd, Pass::Rgb16, &mut cur, hdr.id, images)?,
-            lz_type::RGB24 | lz_type::RGB32 => {
+            ImageType::RGB16 => decode_pass(&mut rd, Pass::Rgb16, &mut cur, hdr.id, images)?,
+            ImageType::RGB24 | ImageType::RGB32 => {
                 decode_pass(&mut rd, Pass::Rgb24, &mut cur, hdr.id, images)?
             }
-            lz_type::RGBA => {
+            ImageType::RGBA => {
                 decode_pass(&mut rd, Pass::Rgb24, &mut cur, hdr.id, images)?;
                 decode_pass(&mut rd, Pass::Alpha, &mut cur, hdr.id, images)?;
             }
@@ -315,7 +303,7 @@ impl<'a> Reader<'a> {
 
 /// The fixed GLZ image header.
 struct Header {
-    image_type: u8,
+    image_type: ImageType,
     top_down: bool,
     width: u32,
     height: u32,
@@ -335,7 +323,7 @@ impl Header {
         }
         let t = rd.u8()?;
         Ok(Header {
-            image_type: t & 0x0f,
+            image_type: ImageType(u32::from(t & 0x0f)),
             top_down: t & 0x10 != 0,
             width: rd.u32()?,
             height: rd.u32()?,
@@ -348,9 +336,9 @@ impl Header {
     /// Bits per pixel of a palette type, `None` for RGB types.
     fn plt_bits(&self) -> Option<u32> {
         match self.image_type {
-            lz_type::PLT1_LE | lz_type::PLT1_BE => Some(1),
-            lz_type::PLT4_LE | lz_type::PLT4_BE => Some(4),
-            lz_type::PLT8 => Some(8),
+            ImageType::PLT1_LE | ImageType::PLT1_BE => Some(1),
+            ImageType::PLT4_LE | ImageType::PLT4_BE => Some(4),
+            ImageType::PLT8 => Some(8),
             _ => None,
         }
     }
@@ -359,7 +347,7 @@ impl Header {
     fn geometry(&self) -> Result<(Storage, usize, u64)> {
         let px = u64::from(self.width) * u64::from(self.height);
         match self.image_type {
-            lz_type::RGB16 | lz_type::RGB24 | lz_type::RGB32 | lz_type::RGBA => {
+            ImageType::RGB16 | ImageType::RGB24 | ImageType::RGB32 | ImageType::RGBA => {
                 if px > Pixmap::MAX_PIXELS {
                     return Err(Error::codec("glz: image too large"));
                 }
@@ -369,7 +357,7 @@ impl Header {
                 let Some(bits) = self.plt_bits() else {
                     return Err(Error::unsupported(format!(
                         "glz: image type {}",
-                        self.image_type
+                        self.image_type.0
                     )));
                 };
                 let min_stride = (u64::from(self.width) * u64::from(bits)).div_ceil(8);
@@ -397,7 +385,7 @@ impl Header {
                 None => {
                     let src = &cur[y as usize * w * 4..][..w * 4];
                     dst.copy_from_slice(src);
-                    if self.image_type != lz_type::RGBA {
+                    if self.image_type != ImageType::RGBA {
                         for px in dst.as_chunks_mut::<4>().0 {
                             px[3] = 0xff;
                         }
@@ -408,10 +396,10 @@ impl Header {
                     let src = &cur[y as usize * stride..][..stride];
                     for (x, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let idx = match self.image_type {
-                            lz_type::PLT8 => src[x],
-                            lz_type::PLT4_LE => (src[x / 2] >> (4 * (x % 2))) & 0x0f,
-                            lz_type::PLT4_BE => (src[x / 2] >> (4 * (1 - x % 2))) & 0x0f,
-                            lz_type::PLT1_LE => (src[x / 8] >> (x % 8)) & 1,
+                            ImageType::PLT8 => src[x],
+                            ImageType::PLT4_LE => (src[x / 2] >> (4 * (x % 2))) & 0x0f,
+                            ImageType::PLT4_BE => (src[x / 2] >> (4 * (1 - x % 2))) & 0x0f,
+                            ImageType::PLT1_LE => (src[x / 8] >> (x % 8)) & 1,
                             _ => (src[x / 8] >> (7 - x % 8)) & 1,
                         };
                         let v = palette[usize::from(idx) % palette.len()];
@@ -791,11 +779,19 @@ mod tests {
         toks
     }
 
-    fn header(ty: u8, top_down: bool, w: u32, h: u32, stride: u32, id: u64, whd: u32) -> Vec<u8> {
+    fn header(
+        ty: ImageType,
+        top_down: bool,
+        w: u32,
+        h: u32,
+        stride: u32,
+        id: u64,
+        whd: u32,
+    ) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&LZ_MAGIC.to_be_bytes());
         v.extend_from_slice(&0x0001_0001u32.to_be_bytes());
-        v.push(ty | if top_down { 0x10 } else { 0 });
+        v.push(ty.0 as u8 | if top_down { 0x10 } else { 0 });
         for x in [w, h, stride] {
             v.extend_from_slice(&x.to_be_bytes());
         }
@@ -875,7 +871,7 @@ mod tests {
     #[test]
     fn hand_built_run() {
         // 4x1 RGB32: one literal pixel, then a run (distance 1, length 3).
-        let mut d = header(lz_type::RGB32, true, 4, 1, 16, 0, 0);
+        let mut d = header(ImageType::RGB32, true, 4, 1, 16, 0, 0);
         d.extend_from_slice(&[0x00, 1, 2, 3, 0x60, 0x00, 0x00]);
         let mut dict = GlzDictionary::new(1 << 20);
         let pix = dict.decode(&d).unwrap();
@@ -887,37 +883,37 @@ mod tests {
     fn hand_built_cross_image() {
         let mut dict = GlzDictionary::new(1 << 20);
         // Image 0: 4 distinct literal pixels.
-        let mut d0 = header(lz_type::RGB24, true, 4, 1, 12, 0, 0);
+        let mut d0 = header(ImageType::RGB24, true, 4, 1, 12, 0, 0);
         d0.extend_from_slice(&[0x03, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4]);
         dict.decode(&d0).unwrap();
         // Image 1 (head = image 0): copy 2 pixels from image 0 at offset 2
         // (ctrl 0x42 = len 2 | ofs 2, ofs high 0, image_dist 1), then a
         // literal.
-        let mut d1 = header(lz_type::RGB24, true, 3, 1, 9, 1, 1);
+        let mut d1 = header(ImageType::RGB24, true, 3, 1, 9, 1, 1);
         d1.extend_from_slice(&[0x42, 0x00, 0x01, 0x00, 9, 9, 9]);
         let pix = dict.decode(&d1).unwrap();
         assert_eq!(pix.data, [3, 3, 3, 255, 4, 4, 4, 255, 9, 9, 9, 255]);
     }
 
     /// Geometry of one test image: `(stride, pass, units, alphabet)`.
-    fn test_geometry(ty: u8, w: u32, h: u32) -> (u32, Pass, usize, Vec<u32>) {
+    fn test_geometry(ty: ImageType, w: u32, h: u32) -> (u32, Pass, usize, Vec<u32>) {
         match ty {
-            lz_type::RGB16 => (
+            ImageType::RGB16 => (
                 w * 2,
                 Pass::Rgb16,
                 (w * h) as usize,
                 (0..6).map(|i| i * 0x0c63).collect(),
             ),
-            lz_type::RGB24 | lz_type::RGB32 | lz_type::RGBA => (
-                w * if ty == lz_type::RGB24 { 3 } else { 4 },
+            ImageType::RGB24 | ImageType::RGB32 | ImageType::RGBA => (
+                w * if ty == ImageType::RGB24 { 3 } else { 4 },
                 Pass::Rgb24,
                 (w * h) as usize,
                 (0..6).map(|i| i * 0x0020_3040 + 7).collect(),
             ),
             _ => {
                 let bits = match ty {
-                    lz_type::PLT8 => 8,
-                    lz_type::PLT4_LE | lz_type::PLT4_BE => 4,
+                    ImageType::PLT8 => 8,
+                    ImageType::PLT4_LE | ImageType::PLT4_BE => 4,
                     _ => 1,
                 };
                 let stride = (w * bits).div_ceil(8);
@@ -933,7 +929,7 @@ mod tests {
 
     /// Independent expectation of the decoded pixels in stream order.
     fn expected(
-        ty: u8,
+        ty: ImageType,
         w: u32,
         stride: u32,
         main: &[u32],
@@ -941,15 +937,15 @@ mod tests {
         pal: &[u32],
     ) -> Vec<[u8; 4]> {
         match ty {
-            lz_type::RGB16 => main
+            ImageType::RGB16 => main
                 .iter()
                 .map(|&v| {
                     let e = |c: u32| (((c & 31) << 3) | ((c & 31) >> 2)) as u8;
                     [e(v), e(v >> 5), e(v >> 10), 0xff]
                 })
                 .collect(),
-            lz_type::RGB24 | lz_type::RGB32 => main.iter().map(|&v| rgb_bgra(v)).collect(),
-            lz_type::RGBA => main
+            ImageType::RGB24 | ImageType::RGB32 => main.iter().map(|&v| rgb_bgra(v)).collect(),
+            ImageType::RGBA => main
                 .iter()
                 .zip(alpha)
                 .map(|(&v, &a)| {
@@ -963,10 +959,10 @@ mod tests {
                 for row in main.chunks(stride as usize) {
                     for x in 0..w as usize {
                         let idx = match ty {
-                            lz_type::PLT8 => row[x],
-                            lz_type::PLT4_LE => (row[x / 2] >> (4 * (x % 2))) & 15,
-                            lz_type::PLT4_BE => (row[x / 2] >> (4 - 4 * (x % 2))) & 15,
-                            lz_type::PLT1_LE => (row[x / 8] >> (x % 8)) & 1,
+                            ImageType::PLT8 => row[x],
+                            ImageType::PLT4_LE => (row[x / 2] >> (4 * (x % 2))) & 15,
+                            ImageType::PLT4_BE => (row[x / 2] >> (4 - 4 * (x % 2))) & 15,
+                            ImageType::PLT1_LE => (row[x / 8] >> (x % 8)) & 1,
                             _ => (row[x / 8] >> (7 - x % 8)) & 1,
                         };
                         px.push(rgb_bgra(pal[idx as usize]));
@@ -979,7 +975,7 @@ mod tests {
 
     /// Encodes and decodes a sequence of images of one type, each allowed to
     /// reference the previous two.
-    fn round_trip_sequence(ty: u8, seed: u64) {
+    fn round_trip_sequence(ty: ImageType, seed: u64) {
         let mut rng = Rng(seed);
         let mut dict = GlzDictionary::new(1 << 20);
         // (id, main units, alpha units)
@@ -1019,7 +1015,7 @@ mod tests {
             emit(pass, &toks, &mut d);
 
             let mut alpha = Vec::new();
-            if ty == lz_type::RGBA {
+            if ty == ImageType::RGBA {
                 let flat: Vec<u32> = prev_a.iter().flat_map(|(_, p)| p.iter().copied()).collect();
                 alpha = synth(&mut rng, units, &[0, 0x80, 0xff], &flat);
                 let atoks = tokenize(Pass::Alpha, &alpha, &prev_a);
@@ -1036,22 +1032,22 @@ mod tests {
         }
         assert!(
             saw_inner && saw_cross,
-            "type {ty}: matcher produced no references"
+            "type {ty:?}: matcher produced no references"
         );
     }
 
     #[test]
     fn round_trip_all_types() {
         for (n, ty) in [
-            lz_type::RGB32,
-            lz_type::RGB24,
-            lz_type::RGB16,
-            lz_type::RGBA,
-            lz_type::PLT8,
-            lz_type::PLT4_LE,
-            lz_type::PLT4_BE,
-            lz_type::PLT1_LE,
-            lz_type::PLT1_BE,
+            ImageType::RGB32,
+            ImageType::RGB24,
+            ImageType::RGB16,
+            ImageType::RGBA,
+            ImageType::PLT8,
+            ImageType::PLT4_LE,
+            ImageType::PLT4_BE,
+            ImageType::PLT1_LE,
+            ImageType::PLT1_BE,
         ]
         .into_iter()
         .enumerate()
@@ -1070,7 +1066,7 @@ mod tests {
         let base: Vec<u32> = (0..200_000)
             .map(|_| rng.next() as u32 & 0xff_ffff)
             .collect();
-        let mut d = header(lz_type::RGB32, true, 1000, 200, 4000, 0, 0);
+        let mut d = header(ImageType::RGB32, true, 1000, 200, 4000, 0, 0);
         let lits: Vec<Tok> = base.iter().map(|&v| Tok::Lit(v)).collect();
         emit(Pass::Rgb24, &lits, &mut d);
         dict.decode(&d).unwrap();
@@ -1104,7 +1100,7 @@ mod tests {
                     want.extend_from_slice(&seg);
                 }
                 let w = want.len() as u32;
-                let mut d = header(lz_type::RGB32, true, w, 1, w * 4, id, id as u32);
+                let mut d = header(ImageType::RGB32, true, w, 1, w * 4, id, id as u32);
                 emit(Pass::Rgb24, &toks, &mut d);
                 let pix = dict.decode(&d).unwrap();
                 let exp: Vec<u8> = want.iter().flat_map(|&v| rgb_bgra(v)).collect();
@@ -1116,13 +1112,13 @@ mod tests {
     }
 
     fn literal_image(id: u64, whd: u32, n: u32, v: u32) -> Vec<u8> {
-        let mut d = header(lz_type::RGB32, true, n, 1, n * 4, id, whd);
+        let mut d = header(ImageType::RGB32, true, n, 1, n * 4, id, whd);
         emit(Pass::Rgb24, &vec![Tok::Lit(v); n as usize], &mut d);
         d
     }
 
     fn cross_ref(id: u64, whd: u32, image_dist: u64) -> Vec<u8> {
-        let mut d = header(lz_type::RGB32, true, 2, 1, 8, id, whd);
+        let mut d = header(ImageType::RGB32, true, 2, 1, 8, id, whd);
         let t = Tok::Ref {
             image_dist,
             ofs: 0,
@@ -1170,7 +1166,7 @@ mod tests {
 
     #[test]
     fn zlib_glz_wrapper() {
-        let mut glz = header(lz_type::RGB32, true, 4, 1, 16, 0, 0);
+        let mut glz = header(ImageType::RGB32, true, 4, 1, 16, 0, 0);
         glz.extend_from_slice(&[0x00, 1, 2, 3, 0x60, 0x00, 0x00]);
         let z = compcol::vec::compress_to_vec::<compcol::zlib::Zlib>(&glz).unwrap();
         let mut payload = Vec::new();
@@ -1198,7 +1194,7 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         let mut dict = GlzDictionary::new(1 << 20);
-        let mut good = header(lz_type::RGB32, true, 4, 1, 16, 0, 0);
+        let mut good = header(ImageType::RGB32, true, 4, 1, 16, 0, 0);
         good.extend_from_slice(&[0x00, 1, 2, 3, 0x60, 0x00, 0x00]);
         for cut in 0..good.len() {
             assert!(dict.decode(&good[..cut]).is_err(), "cut {cut}");
@@ -1216,30 +1212,30 @@ mod tests {
             );
         }
         // Palette type without a palette.
-        let mut d = header(lz_type::PLT8, true, 2, 1, 2, 0, 0);
+        let mut d = header(ImageType::PLT8, true, 2, 1, 2, 0, 0);
         d.extend_from_slice(&[0x01, 0, 1]);
         assert!(dict.decode(&d).is_err());
         assert!(dict.decode_with_palette(&d, Some(&[])).is_err());
         assert!(dict.decode_with_palette(&d, Some(&[1, 2])).is_ok());
         // Bad palette stride.
-        let mut d = header(lz_type::PLT8, true, 2, 1, 9, 0, 0);
+        let mut d = header(ImageType::PLT8, true, 2, 1, 9, 0, 0);
         d.extend_from_slice(&[0x01, 0, 1]);
         assert!(dict.decode_with_palette(&d, Some(&[1, 2])).is_err());
         // Huge dimensions.
-        let d = header(lz_type::RGB32, true, u32::MAX, u32::MAX, 0, 0, 0);
+        let d = header(ImageType::RGB32, true, u32::MAX, u32::MAX, 0, 0, 0);
         assert!(dict.decode(&d).is_err());
         // In-image reference before the start.
-        let mut d = header(lz_type::RGB32, true, 4, 1, 16, 0, 0);
+        let mut d = header(ImageType::RGB32, true, 4, 1, 16, 0, 0);
         d.extend_from_slice(&[0x00, 1, 2, 3, 0x61, 0x00, 0x00]);
         assert!(dict.decode(&d).is_err());
         // Literal run past the end.
-        let mut d = header(lz_type::RGB32, true, 1, 1, 4, 0, 0);
+        let mut d = header(ImageType::RGB32, true, 1, 1, 4, 0, 0);
         d.extend_from_slice(&[0x01, 1, 2, 3, 4, 5, 6]);
         assert!(dict.decode(&d).is_err());
         // Cross reference past the end of the referenced image.
         dict.clear();
         dict.decode(&literal_image(0, 0, 3, 1)).unwrap();
-        let mut d = header(lz_type::RGB32, true, 2, 1, 8, 1, 1);
+        let mut d = header(ImageType::RGB32, true, 2, 1, 8, 1, 1);
         let t = Tok::Ref {
             image_dist: 1,
             ofs: 2,
@@ -1249,7 +1245,7 @@ mod tests {
         assert!(dict.decode(&d).is_err());
         // Cross reference between storage kinds (RGB -> palette).
         dict.decode(&literal_image(1, 0, 3, 1)).unwrap();
-        let mut d = header(lz_type::PLT8, true, 3, 1, 3, 2, 1);
+        let mut d = header(ImageType::PLT8, true, 3, 1, 3, 2, 1);
         let t = Tok::Ref {
             image_dist: 1,
             ofs: 0,
@@ -1258,7 +1254,7 @@ mod tests {
         emit(Pass::Plt, &[t], &mut d);
         assert!(dict.decode_with_palette(&d, Some(&[1])).is_err());
         // Empty image decodes to an empty pixmap.
-        let d = header(lz_type::RGB32, true, 0, 5, 0, 3, 0);
+        let d = header(ImageType::RGB32, true, 0, 5, 0, 3, 0);
         assert_eq!(dict.decode(&d).unwrap().data.len(), 0);
     }
 
@@ -1278,7 +1274,7 @@ mod tests {
                 .collect();
             let main = synth(&mut rng, 60, &[1, 2, 3, 0x40_0000], &flat);
             let alpha = synth(&mut rng, 60, &[0, 255], &[]);
-            let mut d = header(lz_type::RGBA, id % 2 == 0, 10, 6, 40, id, id as u32);
+            let mut d = header(ImageType::RGBA, id % 2 == 0, 10, 6, 40, id, id as u32);
             emit(Pass::Rgb24, &tokenize(Pass::Rgb24, &main, &prev), &mut d);
             emit(Pass::Alpha, &tokenize(Pass::Alpha, &alpha, &prev_a), &mut d);
             streams.push(d);
