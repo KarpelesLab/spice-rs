@@ -15,7 +15,7 @@ use super::conn::{self, ChannelCtx, ChannelSender};
 use super::connector::Connector;
 use crate::handler::{Event, Handlers};
 use crate::wire::consts::{ChannelType, MouseMode};
-use crate::wire::types::ChannelId;
+use crate::wire::types::{ChannelId, ChannelWait};
 use crate::{Error, Result};
 
 /// Per-channel state stored by a [`ChannelSpec`] for public accessors.
@@ -34,6 +34,11 @@ struct Inner {
     threads: Vec<JoinHandle<()>>,
     running: usize,
     close_error: Option<String>,
+    /// Serial of the last frame each live channel has fully processed
+    /// (for `WAIT_FOR_CHANNELS`).
+    serials: HashMap<(u8, u8), u64>,
+    /// Threads blocked in [`Session::wait_for_channels`].
+    serial_waiters: usize,
 }
 
 /// State shared by every channel of one client session.
@@ -55,6 +60,16 @@ pub(crate) struct Session {
     closed: AtomicBool,
     inner: Mutex<Inner>,
     cond: Condvar,
+    /// Signalled (with `inner`) when a channel processed a frame or closed,
+    /// if someone waits for serials.
+    serial_cond: Condvar,
+    /// Client-side playback mute, session-wide (survives channel
+    /// reconnects).
+    pub(crate) playback_mute: AtomicBool,
+    /// A playback stream is started (between `START` and `STOP`).
+    pub(crate) playback_active: AtomicBool,
+    /// Last playback `LATENCY` from the server, in ms (`u32::MAX`: none).
+    pub(crate) playback_latency: AtomicU32,
 }
 
 /// Decrements the running-thread count when a session thread ends (even by
@@ -91,6 +106,10 @@ impl Session {
             closed: AtomicBool::new(false),
             inner: Mutex::new(Inner::default()),
             cond: Condvar::new(),
+            serial_cond: Condvar::new(),
+            playback_mute: AtomicBool::new(false),
+            playback_active: AtomicBool::new(false),
+            playback_latency: AtomicU32::new(u32::MAX),
         })
     }
 
@@ -204,7 +223,12 @@ impl Session {
 
     /// Called by a reader thread when its channel ends.
     pub(crate) fn channel_closed(&self, ty: ChannelType, id: u8, error: Option<String>) {
-        self.lock().channels.remove(&(ty.0, id));
+        {
+            let mut g = self.lock();
+            g.channels.remove(&(ty.0, id));
+            g.serials.remove(&(ty.0, id));
+        }
+        self.serial_cond.notify_all();
         self.handlers.event(Event::ChannelClosed {
             channel: ty,
             id,
@@ -229,7 +253,64 @@ impl Session {
             s.close();
         }
         self.cond.notify_all();
+        self.serial_cond.notify_all();
         self.handlers.event(Event::SessionClosed);
+    }
+
+    /// Records that channel `ty`/`id` has processed the frame with `serial`.
+    pub(crate) fn frame_processed(&self, ty: ChannelType, id: u8, serial: u64) {
+        let mut g = self.lock();
+        g.serials.insert((ty.0, id), serial);
+        let wake = g.serial_waiters > 0;
+        drop(g);
+        if wake {
+            self.serial_cond.notify_all();
+        }
+    }
+
+    /// Blocks until every channel named in `waits` has processed the frame
+    /// with the given serial, the session or channel `me` closes, or
+    /// `timeout` passes. Channels that are not live (never connected,
+    /// skipped, closed) and `me` itself are not waited for. Returns the
+    /// waits still unmet on timeout (empty otherwise).
+    pub(crate) fn wait_for_channels(
+        &self,
+        me: &ChannelSender,
+        waits: &[ChannelWait],
+        timeout: Duration,
+    ) -> Vec<ChannelWait> {
+        let own = (me.channel_type().0, me.id());
+        let deadline = Instant::now() + timeout;
+        let mut g = self.lock();
+        g.serial_waiters += 1;
+        let missed = loop {
+            let pending: Vec<ChannelWait> = waits
+                .iter()
+                .filter(|w| {
+                    let key = (w.channel_type, w.channel_id);
+                    key != own
+                        && g.channels.contains_key(&key)
+                        && g.serials.get(&key).copied().unwrap_or(0) < w.message_serial
+                })
+                .copied()
+                .collect();
+            if pending.is_empty() || self.is_closed() || me.is_closed() {
+                break Vec::new();
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break pending;
+            }
+            // Bounded slices: closing one channel does not signal.
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            g = self
+                .serial_cond
+                .wait_timeout(g, slice)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        g.serial_waiters -= 1;
+        missed
     }
 
     /// Why the session closed, if it was not a local close.

@@ -300,6 +300,17 @@ pub trait AudioHandler: Send + Sync {
         let _ = latency_ms;
     }
 
+    /// The current audio output delay in ms (how long a fragment handed
+    /// to [`playback_data`](Self::playback_data) now takes to be heard),
+    /// if known. Sent to the server as the `audio_delay` of video stream
+    /// reports so it can keep video in sync with audio. Called from the
+    /// display channel threads while playback is started; when `None`, the
+    /// server's last [`playback_latency`](Self::playback_latency) is used
+    /// (or "unknown" if it sent none).
+    fn playback_delay(&self) -> Option<u32> {
+        None
+    }
+
     /// The guest starts capturing. Return a source to send audio, or `None`
     /// to send nothing. `params.mode` is [`AudioDataMode::OPUS`] only if
     /// [`opus_record`](Self::opus_record) returned `true` and the server
@@ -544,8 +555,11 @@ pub enum Event {
         /// Reason.
         reason: LinkError,
     },
-    /// `WAIT_FOR_CHANNELS` (not honoured: messages are processed as they
-    /// arrive).
+    /// `WAIT_FOR_CHANNELS`, reported once the wait is over: the channel
+    /// stops processing messages until the named channels have processed
+    /// the given serials (or
+    /// [`ClientConfig::channel_wait_timeout`](crate::client::ClientConfig::channel_wait_timeout)
+    /// passes, reported as [`Event::MessageError`]).
     WaitForChannels {
         /// Channel type.
         channel: ChannelType,

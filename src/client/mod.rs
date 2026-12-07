@@ -40,7 +40,7 @@ use self::session::{ChannelState, Session};
 use crate::Result;
 use crate::agent::{Caps as AgentCaps, ClipboardFormat, ClipboardSelection};
 use crate::handler::{Event, Handlers, MonitorConfig};
-use crate::wire::consts::{Caps, ChannelType, MouseMode};
+use crate::wire::consts::{Caps, ChannelType, ImageCompression, MouseMode, VideoCodecType};
 use crate::wire::header::DEFAULT_MAX_MESSAGE_SIZE;
 
 // ---------------------------------------------------------------------------
@@ -115,6 +115,10 @@ pub struct ClientConfig {
     pub(crate) client_mouse: bool,
     pub(crate) agent: bool,
     pub(crate) close_timeout: Duration,
+    pub(crate) link_timeout: Duration,
+    pub(crate) channel_wait_timeout: Duration,
+    pub(crate) preferred_compression: Option<ImageCompression>,
+    pub(crate) preferred_video_codecs: Option<Vec<VideoCodecType>>,
 }
 
 impl Default for ClientConfig {
@@ -125,6 +129,10 @@ impl Default for ClientConfig {
             client_mouse: true,
             agent: true,
             close_timeout: Duration::from_secs(5),
+            link_timeout: Duration::from_secs(10),
+            channel_wait_timeout: Duration::from_secs(5),
+            preferred_compression: None,
+            preferred_video_codecs: None,
         }
     }
 }
@@ -166,6 +174,53 @@ impl ClientConfig {
     /// (default 5 s).
     pub fn close_timeout(mut self, t: Duration) -> Self {
         self.close_timeout = t;
+        self
+    }
+
+    /// How long the link handshake of each channel may take, from the TCP
+    /// connection to the link result (default 10 s). A server that accepts
+    /// the connection but never answers fails the channel with
+    /// [`Error::Timeout`](crate::Error::Timeout) instead of hanging
+    /// [`Client::connect`].
+    ///
+    /// The handshake is aborted through the transport's closer
+    /// ([`ChannelStream::with_closer`]; [`TcpConnector`] sets one). A
+    /// transport without a closer cannot be interrupted and is not timed.
+    pub fn link_timeout(mut self, t: Duration) -> Self {
+        self.link_timeout = t;
+        self
+    }
+
+    /// Longest time a channel blocks on a `WAIT_FOR_CHANNELS` request
+    /// (also carried by the display `INVAL_ALL_PIXMAPS`) before going on
+    /// anyway, as spice-gtk does (default 5 s). The timeout is reported as
+    /// [`Event::MessageError`].
+    pub fn channel_wait_timeout(mut self, t: Duration) -> Self {
+        self.channel_wait_timeout = t;
+        self
+    }
+
+    /// Image compression to ask the server for with `PREFERRED_COMPRESSION`
+    /// on every display channel (default `None`: nothing is sent and the
+    /// server keeps its configured compression).
+    pub fn preferred_compression(mut self, c: Option<ImageCompression>) -> Self {
+        self.preferred_compression = c;
+        self
+    }
+
+    /// Video codecs to announce with `PREFERRED_VIDEO_CODEC_TYPE`, most
+    /// preferred first. Codecs the client cannot decode (MJPEG is built in;
+    /// others only if
+    /// [`DisplayHandler::video_codec_supported`](crate::handler::DisplayHandler::video_codec_supported)
+    /// accepts them) are left out; if none remains, nothing is sent.
+    ///
+    /// Default: the embedder's codecs (H.264, VP9, VP8, H.265 in that
+    /// order), then MJPEG.
+    pub fn preferred_video_codecs(
+        mut self,
+        codecs: impl IntoIterator<Item = VideoCodecType>,
+    ) -> Self {
+        self.preferred_video_codecs = Some(codecs.into_iter().collect());
         self
     }
 }

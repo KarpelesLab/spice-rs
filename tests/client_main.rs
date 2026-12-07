@@ -226,6 +226,100 @@ fn message_lists_are_split() {
 }
 
 #[test]
+fn ack_window_counts_frames() {
+    for full in [false, true] {
+        let mut srv = MockServer::new();
+        if full {
+            srv = srv.full_header();
+        }
+        let rec = Recorder::new();
+        let (client, mut main) = connect(&srv, &rec);
+        main.set_ack(1, 2);
+        // One frame of three messages counts once (spice-server counts
+        // frames), so the ACK comes with the next frame, not inside the
+        // list.
+        main.send_list(&[
+            main_msg::multi_media_time(5),
+            main_msg::multi_media_time(6),
+            main_msg::multi_media_time(7),
+        ]);
+        main.send(&main_msg::multi_media_time(8));
+        let mut w = Writer::new();
+        w.u32(4).u64(1);
+        main.send_raw(BaseMsg::PING.0, &w.into_vec());
+        let mut seen = Vec::new();
+        loop {
+            let (t, _) = main.recv();
+            if t == BaseMsgc::ACK.0 || t == BaseMsgc::PONG.0 {
+                seen.push(t);
+            }
+            if t == BaseMsgc::PONG.0 {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            [BaseMsgc::ACK.0, BaseMsgc::PONG.0],
+            "full header: {full}"
+        );
+        client.close();
+    }
+}
+
+/// Accepts one TCP connection and never answers; returns once the client
+/// closes it.
+fn silent(srv: &MockServer) {
+    use std::io::Read;
+    let mut s = srv.accept_tcp();
+    let mut buf = [0u8; 256];
+    while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+}
+
+#[test]
+fn link_timeout_on_main() {
+    let srv = MockServer::new();
+    let script = srv.spawn(|srv| silent(&srv));
+    let start = std::time::Instant::now();
+    let r = Client::connect_with_config(
+        srv.connector(),
+        PASSWORD,
+        Handlers::new(),
+        ClientConfig::new().link_timeout(Duration::from_millis(300)),
+    );
+    assert!(matches!(r, Err(Error::Timeout)), "{r:?}");
+    assert!(start.elapsed() < Duration::from_secs(5));
+    script.join().unwrap();
+}
+
+#[test]
+fn link_timeout_on_sub_channel() {
+    let srv = MockServer::new();
+    let rec = Recorder::new();
+    let script = srv.spawn(|srv| {
+        let mut main = srv.accept();
+        serve_main(&mut main, &init(5, false), &[chan(ChannelType::CURSOR, 0)]);
+        silent(&srv);
+        main
+    });
+    let start = std::time::Instant::now();
+    let client = Client::connect_with_config(
+        srv.connector(),
+        PASSWORD,
+        rec.handlers(),
+        ClientConfig::new().link_timeout(Duration::from_millis(300)),
+    )
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let _main = script.join().unwrap();
+    rec.wait_event(|e| {
+        matches!(e, Event::ChannelConnectFailed { channel, .. } if *channel == ChannelType::CURSOR)
+    });
+    assert_eq!(client.channels(), vec![(ChannelType::MAIN, 0)]);
+    assert!(!client.is_closed());
+    client.close();
+}
+
+#[test]
 fn server_disconnect_closes_client() {
     let srv = MockServer::new();
     let rec = Recorder::new();

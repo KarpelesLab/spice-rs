@@ -8,15 +8,18 @@
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use super::session::Session;
 use crate::handler::Event;
-use crate::wire::consts::{Caps, ChannelType};
+use crate::wire::consts::{BaseMsg, Caps, ChannelType};
 use crate::wire::header::{Framing, SerialCounter};
 use crate::wire::link::{LinkInfo, LinkParams, handshake};
 use crate::wire::msg::OutMessage;
 use crate::wire::msg::common::{BaseServerMsg, CommonAction, CommonState};
+use crate::wire::types::ChannelWait;
 use crate::{Error, Result};
 
 /// Channel-specific message processing, run on the channel's reader thread.
@@ -70,7 +73,39 @@ impl ChannelCtx {
             size: data.len(),
         });
     }
+
+    /// Blocks until the channels named in `waits` have processed the
+    /// messages with the given serials (`WAIT_FOR_CHANNELS`), up to
+    /// [`ClientConfig::channel_wait_timeout`](super::ClientConfig::channel_wait_timeout).
+    /// Channels that are not connected are not waited for. A timeout is
+    /// reported as [`Event::MessageError`] and processing goes on.
+    pub(crate) fn wait_for_channels(&self, msg_type: u16, waits: &[ChannelWait]) {
+        let timeout = self.session.config.channel_wait_timeout;
+        let missed = self.session.wait_for_channels(&self.sender, waits, timeout);
+        if !missed.is_empty() {
+            let list: Vec<String> = missed
+                .iter()
+                .map(|w| {
+                    format!(
+                        "{}:{} serial {}",
+                        ChannelType(w.channel_type),
+                        w.channel_id,
+                        w.message_serial
+                    )
+                })
+                .collect();
+            self.event(Event::MessageError {
+                channel: self.channel_type(),
+                id: self.id(),
+                msg_type,
+                error: format!("timed out waiting for {}", list.join(", ")),
+            });
+        }
+    }
 }
+
+/// Aborts a transport (see [`ChannelStream`](super::ChannelStream)).
+type Closer = Arc<dyn Fn() + Send + Sync>;
 
 struct ConnShared {
     channel_type: ChannelType,
@@ -80,7 +115,7 @@ struct ConnShared {
     writer: Mutex<Box<dyn Write + Send>>,
     serial: SerialCounter,
     closed: AtomicBool,
-    closer: Option<Box<dyn Fn() + Send + Sync>>,
+    closer: Option<Closer>,
 }
 
 /// Thread-safe handle for writing messages on one channel. Cheap to clone.
@@ -199,7 +234,8 @@ pub(crate) fn open(
         return Err(Error::Closed);
     }
     let stream = session.connector.connect(channel_type, id)?;
-    let (mut reader, mut writer, closer) = (stream.reader, stream.writer, stream.closer);
+    let (mut reader, mut writer) = (stream.reader, stream.writer);
+    let closer: Option<Closer> = stream.closer.map(Arc::from);
     let params = LinkParams::new(
         session.session_id(),
         channel_type,
@@ -212,7 +248,8 @@ pub(crate) fn open(
             r: &mut *reader,
             w: &mut *writer,
         };
-        match handshake(&mut d, &params) {
+        let timeout = session.config.link_timeout;
+        match with_timeout(timeout, closer.as_ref(), || handshake(&mut d, &params)) {
             Ok(i) => i,
             Err(e) => {
                 if let Some(c) = &closer {
@@ -236,6 +273,55 @@ pub(crate) fn open(
         closer,
     }));
     Ok(Linked { sender, reader })
+}
+
+/// Runs `f`, aborting the transport with `closer` if it takes longer than
+/// `timeout` (the blocked I/O then fails and the result is
+/// [`Error::Timeout`]). Without a closer `f` just runs.
+fn with_timeout<T>(
+    timeout: Duration,
+    closer: Option<&Closer>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let Some(closer) = closer else {
+        return f();
+    };
+    let done = Mutex::new(false);
+    let cond = Condvar::new();
+    let fired = AtomicBool::new(false);
+    let res = thread::scope(|s| {
+        let timer = thread::Builder::new()
+            .name("spice-link-timer".into())
+            .spawn_scoped(s, || {
+                let deadline = Instant::now() + timeout;
+                let mut g = done.lock().unwrap_or_else(|e| e.into_inner());
+                while !*g {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        fired.store(true, Ordering::Release);
+                        drop(g);
+                        closer();
+                        return;
+                    }
+                    g = cond
+                        .wait_timeout(g, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            });
+        if let Err(e) = timer {
+            return Err(Error::Io(e));
+        }
+        let res = f();
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cond.notify_all();
+        res
+    });
+    if fired.load(Ordering::Acquire) {
+        // Even if `f` finished just in time, the transport is closed now.
+        return Err(Error::Timeout);
+    }
+    res
 }
 
 /// Starts the reader thread of a linked channel, driving `handler`.
@@ -288,6 +374,9 @@ fn reader_loop(
     let (channel, id) = (sender.channel_type(), sender.id());
     let mut common = CommonState::new();
     let mut out = Vec::new();
+    // Frames received: the serial of the last one with the mini header
+    // (the server numbers every frame; the mini header just omits it).
+    let mut frames: u64 = 0;
     let error: Option<String> = 'outer: loop {
         if sender.is_closed() {
             break None;
@@ -302,6 +391,19 @@ fn reader_loop(
                 };
             }
         };
+        frames = frames.wrapping_add(1);
+        let serial = if framing.mini_header {
+            frames
+        } else {
+            frame.header.serial
+        };
+        // The ack window counts frames: spice-server counts each message
+        // it sends, a sub-list or a `SPICE_MSG_LIST` being one message.
+        out.clear();
+        common.frame_received(&mut out);
+        if let Err(e) = send_all(sender, &out) {
+            break e;
+        }
         let msgs = match frame.messages() {
             Ok(m) => m,
             Err(e) => {
@@ -311,23 +413,23 @@ fn reader_loop(
                     msg_type: frame.header.msg_type,
                     error: e.to_string(),
                 });
+                ctx.session.frame_processed(channel, id, serial);
                 continue;
             }
         };
         for m in msgs {
             out.clear();
-            let res = common.handle(m.msg_type, m.data, &mut out);
-            for o in &out {
-                if let Err(e) = sender.send(o) {
-                    break 'outer if sender.is_closed() && matches!(e, Error::Closed) {
-                        None
-                    } else {
-                        Some(e.to_string())
-                    };
-                }
+            let res = common.handle_message(m.msg_type, m.data, &mut out);
+            if let Err(e) = send_all(sender, &out) {
+                break 'outer e;
             }
             let res = match res {
                 Ok(CommonAction::NotCommon) => handler.handle(&ctx, m.msg_type, m.data),
+                Ok(CommonAction::Event(BaseServerMsg::WaitForChannels(waits))) => {
+                    ctx.wait_for_channels(BaseMsg::WAIT_FOR_CHANNELS.0, &waits);
+                    common_event(&ctx, m.msg_type, BaseServerMsg::WaitForChannels(waits));
+                    Ok(())
+                }
                 Ok(CommonAction::Event(b)) => {
                     common_event(&ctx, m.msg_type, b);
                     Ok(())
@@ -346,10 +448,25 @@ fn reader_loop(
                 }),
             }
         }
+        ctx.session.frame_processed(channel, id, serial);
     };
     sender.close();
     handler.closed(&ctx);
     ctx.session.channel_closed(channel, id, error);
+}
+
+/// Sends the common replies. On failure, returns the reader's exit reason.
+fn send_all(sender: &ChannelSender, out: &[OutMessage]) -> std::result::Result<(), Option<String>> {
+    for o in out {
+        if let Err(e) = sender.send(o) {
+            return Err(if sender.is_closed() && matches!(e, Error::Closed) {
+                None
+            } else {
+                Some(e.to_string())
+            });
+        }
+    }
+    Ok(())
 }
 
 fn common_event(ctx: &ChannelCtx, msg_type: u16, m: BaseServerMsg<'_>) {
