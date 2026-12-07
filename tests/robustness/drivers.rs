@@ -28,7 +28,7 @@ use spice::codec::bitmap::{self, BitmapFormat, Palette};
 use spice::codec::glz::GlzDictionary;
 use spice::codec::{inflate, jpeg, lz, lz4, quic};
 use spice::cursor::{CursorCache, CursorShape};
-use spice::image::{ImageDecoder, ImagePixels};
+use spice::image::{Image, ImageDecoder, ImagePayload};
 use spice::wire::consts::{ChannelType, CursorType};
 use spice::wire::header::{Framing, split_messages};
 use spice::wire::link::{self, LinkHeader, LinkParams, LinkReply};
@@ -298,11 +298,18 @@ pub fn image_decode(data: &[u8]) {
             0xf2 => dec.invalidate_all_palettes(),
             0xf3 => dec.invalidate_palette(u64::from(offset)),
             _ => {
+                if let Ok(image) = Image::parse(body, u32::from(offset)) {
+                    let jpeg = match &image.payload {
+                        ImagePayload::Jpeg(j) => Some(*j),
+                        ImagePayload::JpegAlpha(j) => Some(j.jpeg),
+                        _ => None,
+                    };
+                    if jpeg.is_some_and(jpeg_too_big) {
+                        continue;
+                    }
+                }
                 if let Ok(img) = dec.decode(body, u32::from(offset), &surfaces) {
                     check_pixmap(&img.pixels);
-                    if let ImagePixels::Shared(p) = img.pixels {
-                        let _ = p;
-                    }
                 }
             }
         }
@@ -395,8 +402,20 @@ pub fn codec_lz4(data: &[u8]) {
     }
 }
 
+/// JPEG frames above 1 Mpx are skipped: JPEG legitimately expands a few
+/// bytes of all-zero blocks into a full frame (up to `Pixmap::MAX_PIXELS`),
+/// so decode time is linear in the declared size, not the input. That is
+/// expected behaviour, but under coverage instrumentation it turns into
+/// fuzzer timeouts that hide real findings.
+fn jpeg_too_big(data: &[u8]) -> bool {
+    jpeg::decode_header(data).is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > 1 << 20)
+}
+
 /// JPEG: the whole input is the file.
 pub fn codec_jpeg(data: &[u8]) {
+    if jpeg_too_big(data) {
+        return;
+    }
     let hdr = jpeg::decode_header(data);
     if let Ok(p) = jpeg::decode(data) {
         check_pixmap(&p);
