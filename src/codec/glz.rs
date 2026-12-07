@@ -377,6 +377,10 @@ impl Header {
     /// Writes the stream-order decoded units into the top-down `out`.
     fn render(&self, cur: &[u8], palette: &[u32], out: &mut Pixmap) {
         let h = self.height;
+        if self.width == 0 {
+            // Nothing to draw; don't walk (up to 2^28) empty rows.
+            return;
+        }
         let w = self.width as usize;
         for y in 0..h {
             let dst_y = if self.top_down { y } else { h - 1 - y };
@@ -1256,6 +1260,18 @@ mod tests {
         // Empty image decodes to an empty pixmap.
         let d = header(ImageType::RGB32, true, 0, 5, 0, 3, 0);
         assert_eq!(dict.decode(&d).unwrap().data.len(), 0);
+    }
+
+    /// Fuzz regression: a 0 x 2^27 image passes the window check (0 pixels)
+    /// and must not walk 2^27 empty rows.
+    #[test]
+    fn zero_width_tall_image_is_cheap() {
+        let mut dict = GlzDictionary::new(16);
+        let d = header(lz_type::RGB16, true, 0, 1 << 27, 0, 0, 0);
+        let start = std::time::Instant::now();
+        let p = dict.decode(&d).unwrap();
+        assert_eq!((p.width, p.height, p.data.len()), (0, 1 << 27, 0));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 
     #[test]

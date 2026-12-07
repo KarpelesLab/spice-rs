@@ -339,6 +339,10 @@ pub fn decode(data: &[u8], palette: Option<&[u32]>) -> Result<Pixmap> {
         if pal.is_empty() {
             return Err(err("empty palette"));
         }
+        if hdr.width == 0 {
+            // Zero-area image: don't walk (up to 2^28) empty rows.
+            return Ok(out);
+        }
         let mut idx = vec![[0u8; 1]; units];
         decompress(&mut inp, &mut idx, 3)?;
         let stride = hdr.stride as usize;
@@ -554,6 +558,16 @@ mod tests {
             d.extend_from_slice(&v.to_be_bytes());
         }
         d
+    }
+
+    /// Fuzz regression: a 39-byte PLT8 stream declaring 0 x 0x27000000 made
+    /// the palette path walk every (empty) row.
+    #[test]
+    fn zero_width_tall_palette_image_is_cheap() {
+        let start = std::time::Instant::now();
+        let p = decode(&hdr(5, 0, 1 << 27, 0), Some(&[0])).unwrap();
+        assert_eq!((p.width, p.height, p.data.len()), (0, 1 << 27, 0));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 
     #[test]
