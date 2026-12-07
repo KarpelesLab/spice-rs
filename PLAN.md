@@ -142,41 +142,41 @@ Done: the sans-I/O state machines in `src/agent/`, wired to the main channel (`c
 
 Done: `canvas/` (surfaces, clip, every draw op except STROKE/TEXT; COMPOSITE without SATURATE, disjoint/conjoint ops or blend modes), `wire::msg::display` (all messages), and `image/`. Remaining: the channel itself wiring these together.
 
-- [ ] `DISPLAY_INIT` (cache size, glz window), `PREFERRED_COMPRESSION`, `PREFERRED_VIDEO_CODEC_TYPE`; advertise only caps we implement
-- [ ] Surfaces: `SURFACE_CREATE` / `SURFACE_DESTROY` for all ids and formats (32_xRGB, 32_ARGB, 16_555, 16_565, 8_A, 1_A). `MODE`, `RESET`, `MARK`.
-- [ ] Clip (none/rects), applied to every op
-- [ ] Draw ops: FILL (solid and pattern brush, ropd, mask), COPY (src_area and scaling: nearest/interpolate), OPAQUE, BLEND, BLACKNESS, WHITENESS, INVERS, TRANSPARENT, ALPHA_BLEND, COMPOSITE, ROP3, COPY_BITS. Later: STROKE and TEXT (rare with QXL/virtio; send an event if unsupported).
-- [ ] `MONITORS_CONFIG` → handler
-- [ ] Streams: CREATE / DATA / DATA_SIZED / CLIP / DESTROY / DESTROY_ALL / ACTIVATE_REPORT + `STREAM_REPORT`. MJPEG is decoded and blitted via `oxideav-mjpeg`. VP8/VP9/H264/H265 are decoded with the matching oxideav crates once they decode for real (they are scaffolds today), behind cargo features. Until then a codec is only advertised if the embedder registers a `VideoDecoder`.
-- [ ] `QUALITY_INDICATOR`, GL_SCANOUT/GL_DRAW: ignore (never advertise GL_SCANOUT)
-- [ ] Tests: synthetic draw sequences against expected framebuffers
+- [x] `DISPLAY_INIT` (cache size, glz window), `PREFERRED_COMPRESSION`, `PREFERRED_VIDEO_CODEC_TYPE`; advertise only caps we implement
+- [x] Surfaces: `SURFACE_CREATE` / `SURFACE_DESTROY` for all ids and formats (32_xRGB, 32_ARGB, 16_555, 16_565, 8_A, 1_A). `MODE`, `RESET`, `MARK`.
+- [x] Clip (none/rects), applied to every op
+- [~] Draw ops (all except STROKE/TEXT): FILL (solid and pattern brush, ropd, mask), COPY (src_area and scaling: nearest/interpolate), OPAQUE, BLEND, BLACKNESS, WHITENESS, INVERS, TRANSPARENT, ALPHA_BLEND, COMPOSITE, ROP3, COPY_BITS. Later: STROKE and TEXT (rare with QXL/virtio; send an event if unsupported).
+- [x] `MONITORS_CONFIG` → handler
+- [x] Streams: CREATE / DATA / DATA_SIZED / CLIP / DESTROY / DESTROY_ALL / ACTIVATE_REPORT + `STREAM_REPORT`. MJPEG is decoded and blitted via `oxideav-mjpeg`. VP8/VP9/H264/H265 are decoded with the matching oxideav crates once they decode for real (they are scaffolds today), behind cargo features. Until then a codec is only advertised if the embedder registers a `VideoDecoder`.
+- [x] `QUALITY_INDICATOR`, GL_SCANOUT/GL_DRAW: ignore (never advertise GL_SCANOUT)
+- [x] Tests: synthetic draw sequences against expected framebuffers
 
 ## Phase 6 — inputs & cursor (Go: `ch-inputs.go`, `ch-cursor.go`)
 
 Done: `wire::msg::{inputs,cursor}`, scancode helpers, and `cursor.rs` (all shape types plus the cache). Remaining: the channel runtime.
 
-- [ ] Inputs: KEY_DOWN/UP (PC XT scancodes, with helpers for extended `E0` keys), KEY_SCANCODE cap, KEY_MODIFIERS both ways (LED state to handler), MOUSE_POSITION (client mode), MOUSE_MOTION (server mode, relative), PRESS/RELEASE with the full button mask (left/middle/right/up/down/side/extra), MOTION_ACK flow control (`SPICE_INPUT_MOTION_ACK_BUNCH`)
-- [ ] Cursor: INIT / SET / MOVE / HIDE / RESET / TRAIL / INVAL_ONE / INVAL_ALL; cursor cache; types ALPHA, MONO (AND/XOR masks), COLOR4/8/16/24/32; hotspot. Handler gets `CursorImage { w, h, hot_x, hot_y, bgra }` or hidden/position updates.
+- [x] Inputs: KEY_DOWN/UP (PC XT scancodes, with helpers for extended `E0` keys), KEY_SCANCODE cap, KEY_MODIFIERS both ways (LED state to handler), MOUSE_POSITION (client mode), MOUSE_MOTION (server mode, relative), PRESS/RELEASE with the full button mask (left/middle/right/up/down/side/extra), MOTION_ACK flow control (`SPICE_INPUT_MOTION_ACK_BUNCH`)
+- [x] Cursor: INIT / SET / MOVE / HIDE / RESET / TRAIL / INVAL_ONE / INVAL_ALL; cursor cache; types ALPHA, MONO (AND/XOR masks), COLOR4/8/16/24/32; hotspot. Handler gets `CursorImage { w, h, hot_x, hot_y, bgra }` or hidden/position updates.
 
 ## Phase 7 — audio (Go: `ch-playback.go`, `ch-record.go`, `timebuffer.go`)
 
 No audio device. Opus is passed through because `oxideav-opus` is still a scaffold on crates.io. Done: `wire::msg::{playback,record,port}`. Remaining: the channel runtime.
 
-- [ ] Playback: MODE, START (channels, S16, freq, time), DATA, STOP, VOLUME, MUTE, LATENCY → `AudioHandler`. Raw mode gives `&[i16]` interleaved. Opus mode gives the Opus packet plus the stream params. Advertise the OPUS cap only if the embedder says it can decode, so the default handler always gets PCM.
-- [ ] Record: START → embedder-provided `AudioSource` (pull model). Send MODE, START_MARK, DATA with mm_time. Raw PCM by default, Opus if the source supplies encoded packets.
-- [ ] Optional helper: a `JitterBuffer` that schedules fragments by mm_time (port of `timeBuffer`, without PortAudio)
-- [ ] Client-side mute (Go `SetMute`) becomes "drop DATA before the handler"
+- [x] Playback: MODE, START (channels, S16, freq, time), DATA, STOP, VOLUME, MUTE, LATENCY → `AudioHandler`. Raw mode gives `&[i16]` interleaved. Opus mode gives the Opus packet plus the stream params. Advertise the OPUS cap only if the embedder says it can decode, so the default handler always gets PCM.
+- [x] Record: START → embedder-provided `AudioSource` (pull model). Send MODE, START_MARK, DATA with mm_time. Raw PCM by default, Opus if the source supplies encoded packets.
+- [x] Optional helper: a `JitterBuffer` that schedules fragments by mm_time (port of `timeBuffer`, without PortAudio)
+- [x] Client-side mute (Go `SetMute`) becomes "drop DATA before the handler"
 
 ## Phase 8 — port / WebDAV channel (later)
 
-- [ ] Generic SpiceVMC/port channel: `PORT_INIT` (name, opened), `PORT_EVENT`, DATA both ways, exposed as a byte pipe per port
-- [ ] WebDAV folder sharing on top of it: the client-side mux of the webdav channel. Serving WebDAV is out of scope; we expose the multiplexed streams and let the embedder bring a server.
+- [x] Generic SpiceVMC/port channel: `PORT_INIT` (name, opened), `PORT_EVENT`, DATA both ways, exposed as a byte pipe per port
+- [x] WebDAV folder sharing on top of it: the client-side mux of the webdav channel. Serving WebDAV is out of scope; we expose the multiplexed streams and let the embedder bring a server.
 
 ## Phase 9 — hardening & release
 
 - [ ] Fuzz harness (`fuzz/`, cargo-fuzz, excluded from the package) for framing, link reply, each codec, agent reassembly, display message parsing. Also add a randomized-input robustness test that runs under `cargo test`.
-- [ ] Interop CI job: start QEMU (`-vga qxl -spice port=…,disable-ticketing=on` and a ticketed variant) on ubuntu runners, connect, wait for a non-black frame, and exercise inputs
-- [ ] Example: `examples/screenshot.rs` (connect, wait for first MARK, write PPM; no image deps)
+- [~] Interop CI job (`.github/workflows/interop.yml`, awaiting first green run): start QEMU (`-vga qxl -spice port=…,disable-ticketing=on` and a ticketed variant) on ubuntu runners, connect, wait for a non-black frame, and exercise inputs
+- [x] Example: `examples/screenshot.rs` (connect, wait for first MARK, write PPM; no image deps)
 - [ ] Docs pass (`#![warn(missing_docs)]` already on), CHANGELOG, then let release-plz cut `0.1.0`
 
 ## Out of scope (for now)
