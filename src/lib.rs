@@ -11,3 +11,13 @@
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod agent;
+pub mod canvas;
+pub mod codec;
+pub mod error;
+pub mod pixmap;
+pub mod wire;
+
+pub use error::{Error, LinkError, Result};
+pub use pixmap::Pixmap;
