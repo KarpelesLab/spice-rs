@@ -1,0 +1,28 @@
+[package]
+name = "spice-rs"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A pure-Rust, GUI-less client library for the SPICE remote display protocol (QEMU / libvirt)."
+repository = "https://github.com/KarpelesLab/spice-rs"
+license = "MIT"
+keywords = ["spice", "qemu", "remote-desktop", "vdi", "protocol"]
+categories = ["network-programming", "virtualization", "multimedia"]
+# Keep CI config and the reference test corpus out of the published crate.
+exclude = [".github", "testdata", "PLAN.md", "CLAUDE.md"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lib]
+name = "spice"
+
+[features]
+default = []
+
+[dependencies]
+# Intentionally empty in the scaffold. Phase 1 (link/auth) adds the one and
+# only dependency, for RSA-OAEP(SHA-1) ticket encryption to the server's
+# 1024-bit SPKI key:
+#   purecrypto = { version = "0.10.8", default-features = false, features = ["std", "rsa", "der", "hash", "rng", "linux-getrandom"] }
+# Everything else (framing, image codecs, JPEG, LZ4, inflate) lives in-crate.

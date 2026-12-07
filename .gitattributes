@@ -1,0 +1,2 @@
+# Test vectors are compared byte-for-byte: check them out exactly as committed.
+testdata/** -text
