@@ -137,9 +137,8 @@ pub fn mouse_release(button: MouseButton, buttons: MouseButtonMask) -> OutMessag
 /// PC/XT scancode set 1 constants and helpers.
 ///
 /// A key is a `u16`: plain keys are their one-byte make code (`0x00xx`);
-/// `E0`-prefixed extended keys are `0xE0xx`. Use [`down`] / [`up`] to get
-/// the packed `u32` for [`key_down`](super::key_down) /
-/// [`key_up`](super::key_up).
+/// `E0`-prefixed extended keys are `0xE0xx`. Use [`down`](scancode::down) /
+/// [`up`](scancode::up) to get the packed `u32` for [`key_down`] / [`key_up`].
 pub mod scancode {
     /// Packs a set-1 key (see the [module docs](self)) into a `KEY_DOWN`
     /// code: `0x00xx` → `0xxx`, `0xE0xx` → `0xxxE0`.
