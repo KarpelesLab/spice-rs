@@ -174,7 +174,7 @@ No audio device. Opus is passed through because `oxideav-opus` is still a scaffo
 
 ## Phase 9 — hardening & release
 
-- [ ] Fuzz harness (`fuzz/`, cargo-fuzz, excluded from the package) for framing, link reply, each codec, agent reassembly, display message parsing. Also add a randomized-input robustness test that runs under `cargo test`.
+- [x] Fuzz harness (`fuzz/`, cargo-fuzz, excluded from the package) for framing, link reply, each codec, agent reassembly, display message parsing. Also add a randomized-input robustness test that runs under `cargo test`.
 - [~] Interop CI job (`.github/workflows/interop.yml`, awaiting first green run): start QEMU (`-vga qxl -spice port=…,disable-ticketing=on` and a ticketed variant) on ubuntu runners, connect, wait for a non-black frame, and exercise inputs
 - [x] Example: `examples/screenshot.rs` (connect, wait for first MARK, write PPM; no image deps)
 - [ ] Docs pass (`#![warn(missing_docs)]` already on), CHANGELOG, then let release-plz cut `0.1.0`
