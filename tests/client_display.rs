@@ -373,16 +373,24 @@ fn init_messages_and_caps() {
     for bit in [0, 1, 2, 3, 4, 5, 6, 8, 9, 12] {
         assert!(disp.client_has_cap(bit), "cap {bit}");
     }
-    for bit in [7, 10, 11, 13, 14, 15] {
+    for bit in [7, 11, 13, 14, 15] {
         assert!(!disp.client_has_cap(bit), "cap {bit}");
     }
+    // CODEC_VP8: decoded in-crate with the `vp8` feature.
+    assert_eq!(disp.client_has_cap(10), cfg!(feature = "vp8"));
     let mut want = vec![0u8];
     want.extend_from_slice(&(20i64 * 1024 * 1024).to_le_bytes());
     want.push(0);
     want.extend_from_slice(&(3i32 * 1024 * 1024).to_le_bytes());
     assert_eq!(disp.expect(DisplayMsgc::INIT), want);
     // No PREFERRED_COMPRESSION by default: the server keeps its setting.
-    assert_eq!(disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE), [1, 1]);
+    // Built-in VP8 is preferred to MJPEG.
+    let want: &[u8] = if cfg!(feature = "vp8") {
+        &[2, 2, 1]
+    } else {
+        &[1, 1]
+    };
+    assert_eq!(disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE), want);
     assert!(client.channels().contains(&(ChannelType::DISPLAY, 0)));
     client.close();
 }
@@ -397,6 +405,15 @@ impl DisplayHandler for Codecs {
 }
 
 fn connect_display(handlers: Handlers, config: ClientConfig) -> (Client, ServerChannel) {
+    let (client, _main, disp) = connect_display_main(handlers, config);
+    (client, disp)
+}
+
+/// [`connect_display`], keeping the main channel open.
+fn connect_display_main(
+    handlers: Handlers,
+    config: ClientConfig,
+) -> (Client, ServerChannel, ServerChannel) {
     let srv = MockServer::new().with_channel_caps(ChannelType::DISPLAY, vec![SERVER_CAPS]);
     let script = srv.spawn(|srv| {
         let mut main = srv.accept();
@@ -408,9 +425,9 @@ fn connect_display(handlers: Handlers, config: ClientConfig) -> (Client, ServerC
         (main, srv.accept())
     });
     let client = Client::connect_with_config(srv.connector(), PASSWORD, handlers, config).unwrap();
-    let (_main, mut disp) = script.join().unwrap();
+    let (main, mut disp) = script.join().unwrap();
     disp.expect(DisplayMsgc::INIT);
-    (client, disp)
+    (client, main, disp)
 }
 
 #[test]
@@ -454,6 +471,16 @@ fn preferred_compression_and_codecs() {
     let (client, mut disp) = connect_display(Handlers::new(), config);
     disp.expect_silence(Duration::from_millis(200), &[]);
     client.close();
+
+    // A built-in codec is decodable without the embedder.
+    #[cfg(feature = "vp8")]
+    {
+        let config =
+            ClientConfig::new().preferred_video_codecs([VideoCodecType::H264, VideoCodecType::VP8]);
+        let (client, mut disp) = connect_display(Handlers::new(), config);
+        assert_eq!(disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE), [1, 2]);
+        client.close();
+    }
 }
 
 #[test]
@@ -843,7 +870,7 @@ fn mjpeg_stream_and_reports() {
         &stream_create(
             5,
             0,
-            VideoCodecType::VP8,
+            VideoCodecType::H264,
             true,
             16,
             16,
@@ -1190,5 +1217,232 @@ fn stream_report_audio_delay() {
     pb.send_raw(PlaybackMsg::LATENCY.0, &160u32.to_le_bytes());
     rec.wait_for(|r| *r == Rec::Other("latency 160".into()));
     assert_eq!(report(&mut disp), u32::MAX);
+    client.close();
+}
+
+// --- built-in video codecs --------------------------------------------------
+
+/// The frames of a `testdata/video` clip: 12 frames, key frames at 0 and 6.
+///
+/// Made with ffmpeg / libvpx in spice-server's realtime configuration
+/// (`-c:v libvpx -b:v 400k -qmin 10 -error-resilient 1 -lag-in-frames 0
+/// -deadline realtime -cpu-used 4 -g 6 -auto-alt-ref 0` on `testsrc2`; the
+/// odd clip scaled to 97x61), one IVF frame per file. `last.yuv` is
+/// ffmpeg's decode of the last frame (I420), `last.bgra` (even clip) its
+/// BT.601 limited-range conversion with nearest chroma.
+#[cfg(feature = "vp8")]
+fn clip(name: &str) -> Vec<Vec<u8>> {
+    (0..12)
+        .map(|i| fixture(&format!("video/{name}/{i:03}.bin")))
+        .collect()
+}
+
+/// BGR of an I420 picture, BT.601 limited range, nearest chroma (float).
+#[cfg(feature = "vp8")]
+fn i420_to_bgr(yuv: &[u8], w: usize, h: usize) -> Vec<[u8; 3]> {
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (y, rest) = yuv.split_at(w * h);
+    let (u, v) = rest.split_at(cw * ch);
+    let mut out = Vec::new();
+    for r in 0..h {
+        for c in 0..w {
+            let l = (f64::from(y[r * w + c]) - 16.0) * 255.0 / 219.0;
+            let d = (f64::from(u[(r / 2) * cw + c / 2]) - 128.0) * 255.0 / 224.0;
+            let e = (f64::from(v[(r / 2) * cw + c / 2]) - 128.0) * 255.0 / 224.0;
+            let q = |x: f64| x.round().clamp(0.0, 255.0) as u8;
+            out.push([
+                q(l + 1.772 * d),
+                q(l - 0.344_136 * d - 0.714_136 * e),
+                q(l + 1.402 * e),
+            ]);
+        }
+    }
+    out
+}
+
+/// PSNR (dB) of the `w`x`h` area of `p` at `(x0, y0)` against `want`.
+#[cfg(feature = "vp8")]
+fn psnr(p: &Pixmap, x0: u32, y0: u32, w: u32, h: u32, want: &[[u8; 3]]) -> f64 {
+    let mut se = 0.0;
+    for y in 0..h {
+        for x in 0..w {
+            let px = &p.row(y0 + y)[(x0 + x) as usize * 4..][..4];
+            assert_eq!(px[3], 0xff);
+            let r = want[(y * w + x) as usize];
+            for i in 0..3 {
+                se += (f64::from(px[i]) - f64::from(r[i])).powi(2);
+            }
+        }
+    }
+    if se == 0.0 {
+        return 99.0;
+    }
+    10.0 * (255.0f64.powi(2) * f64::from(w * h * 3) / se).log10()
+}
+
+#[cfg(feature = "vp8")]
+fn wait_invalidates(rec: &Recorder, n: usize) {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while invalidates(rec).len() < n {
+        assert!(std::time::Instant::now() < deadline, "frames not drawn");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(feature = "vp8")]
+#[test]
+fn vp8_streams_are_decoded() {
+    let rec = Recorder::new();
+    let (client, _main, mut disp) = connect(&rec);
+    primary(&mut disp);
+
+    // Odd size, top-down, frames ahead of time (queued decoded), reports.
+    let (w, h) = (97, 61);
+    let dest = rect(5, 7, 5 + w, 7 + h);
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(
+            1,
+            0,
+            VideoCodecType::VP8,
+            true,
+            w as u32,
+            h as u32,
+            dest,
+            &[],
+        ),
+    );
+    disp.send_raw(
+        DisplayMsg::STREAM_ACTIVATE_REPORT.0,
+        &activate_report(1, 9, 13, 60_000),
+    );
+    let mm = client.mm_time().wrapping_add(300);
+    for (i, f) in clip("vp8-odd").iter().enumerate() {
+        disp.send_raw(
+            DisplayMsg::STREAM_DATA.0,
+            &stream_data(1, mm + i as u32 * 10, f),
+        );
+    }
+    // A corrupt frame: reported, counted as dropped, the channel goes on.
+    disp.send_raw(
+        DisplayMsg::STREAM_DATA.0,
+        &stream_data(1, mm + 200, &[0x50, 0x01, 0x00, 0x9d]),
+    );
+    let r = disp.recv_type(DisplayMsgc::STREAM_REPORT);
+    let u = |i: usize| u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap());
+    assert_eq!((u(0), u(1), u(2), u(3)), (1, 9, mm, mm + 200));
+    assert_eq!((u(4), u(5)), (13, 1)); // frames, drops
+    wait_invalidates(&rec, 12);
+    let errors = message_errors(&rec);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].0, DisplayMsg::STREAM_DATA.0);
+    assert!(errors[0].1.contains("vp8"), "{errors:?}");
+    let want = i420_to_bgr(&fixture("video/vp8-odd/last.yuv"), 97, 61);
+    let surf = client.display_surface(0, 0).unwrap();
+    let db = psnr(&surf, 5, 7, 97, 61, &want);
+    assert!(db > 45.0, "odd clip: {db:.1} dB");
+    assert!(invalidates(&rec).iter().all(|r| *r == dest));
+    disp.send_raw(DisplayMsg::STREAM_DESTROY.0, &1u32.to_le_bytes());
+    rec.wait_for(|r| *r == Rec::StreamDestroyed(0, 1));
+
+    // Even size, bottom-up, late frames (drawn on arrival).
+    let (w, h) = (64, 48);
+    let dest = rect(32, 24, 32 + w, 24 + h);
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(
+            2,
+            0,
+            VideoCodecType::VP8,
+            false,
+            w as u32,
+            h as u32,
+            dest,
+            &[],
+        ),
+    );
+    for f in clip("vp8-even") {
+        disp.send_raw(DisplayMsg::STREAM_DATA.0, &stream_data(2, 0, &f));
+    }
+    sync(&mut disp, &rec);
+    assert_eq!(message_errors(&rec).len(), 1);
+    let bgra = fixture("video/vp8-even/last.bgra");
+    let want: Vec<[u8; 3]> = (0..48)
+        .rev()
+        .flat_map(|y| bgra[y * 64 * 4..][..64 * 4].as_chunks::<4>().0.to_vec())
+        .map(|p| [p[0], p[1], p[2]])
+        .collect();
+    let surf = client.display_surface(0, 0).unwrap();
+    let db = psnr(&surf, 32, 24, 64, 48, &want);
+    assert!(db > 45.0, "even clip: {db:.1} dB");
+
+    // Each stream has its own decoder: a re-created stream starts afresh,
+    // so an inter frame first is an error; its next key frame decodes.
+    let even = clip("vp8-even");
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(2, 0, VideoCodecType::VP8, true, 64, 48, dest, &[]),
+    );
+    disp.send_raw(DisplayMsg::STREAM_DATA.0, &stream_data(2, 0, &even[7]));
+    disp.send_raw(DisplayMsg::STREAM_DATA.0, &stream_data(2, 0, &even[6]));
+    let before = invalidates(&rec).len();
+    sync(&mut disp, &rec);
+    assert_eq!(message_errors(&rec).len(), 2);
+    assert_eq!(invalidates(&rec).len(), before + 1);
+    client.close();
+}
+
+/// A display handler that takes VP8 frames undecoded.
+#[derive(Default)]
+struct PassVp8(std::sync::Mutex<Vec<(u32, usize)>>);
+
+impl DisplayHandler for PassVp8 {
+    fn video_codec_supported(&self, codec: VideoCodecType) -> bool {
+        codec == VideoCodecType::VP8
+    }
+    fn stream_frame(&self, _display: u8, frame: &spice::handler::StreamFrame<'_>) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .push((frame.stream_id, frame.data.len()));
+        true
+    }
+}
+
+#[test]
+fn embedder_codec_overrides_builtin() {
+    let pass = Arc::new(PassVp8::default());
+    let (client, _main, mut disp) = connect_display_main(
+        Handlers::new().with_display(pass.clone()),
+        ClientConfig::new(),
+    );
+    assert!(disp.client_has_cap(10));
+    assert_eq!(
+        disp.expect(DisplayMsgc::PREFERRED_VIDEO_CODEC_TYPE),
+        [2, 2, 1]
+    );
+    disp.send_raw(
+        DisplayMsg::SURFACE_CREATE.0,
+        &surface_create(0, W, H, SurfaceFmt::FMT_32_XRGB, true),
+    );
+    disp.send_raw(
+        DisplayMsg::STREAM_CREATE.0,
+        &stream_create(1, 0, VideoCodecType::VP8, true, 4, 4, rect(0, 0, 4, 4), &[]),
+    );
+    // Not a valid VP8 frame: passed through as is, never decoded.
+    disp.send_raw(DisplayMsg::STREAM_DATA.0, &stream_data(1, 0, &[1, 2, 3]));
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while pass.0.lock().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "frame not passed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(*pass.0.lock().unwrap(), [(1, 3)]);
+    let surf = client.display_surface(0, 0).unwrap();
+    assert!(
+        surf.row(0)[..16]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == if i % 4 == 3 { 0xff } else { 0 })
+    );
     client.close();
 }
