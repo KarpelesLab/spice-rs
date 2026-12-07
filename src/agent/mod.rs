@@ -12,10 +12,12 @@
 //! monitor position) are chosen from the *negotiated* caps:
 //! `Caps::client_default().intersection(&agent_caps)`.
 
+mod clipboard;
 mod message;
 mod stream;
 mod types;
 
+pub use clipboard::{ClipboardEvent, ClipboardState, RequestId};
 pub use message::{
     AgentHeader, AgentMessage, DeviceDisplayInfo, FileXferDetail, MonConfig, MonitorMm,
     MonitorsConfig,
