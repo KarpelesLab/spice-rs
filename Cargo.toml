@@ -1,6 +1,6 @@
 [package]
 name = "spice-rs"
-version = "0.0.0"
+version = "0.0.1"
 edition = "2024"
 rust-version = "1.95"
 description = "A pure-Rust, GUI-less client library for the SPICE remote display protocol (QEMU / libvirt)."
